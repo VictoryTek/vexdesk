@@ -43,12 +43,11 @@ impl FakeServer {
 
     /// Send any message with no payload.
     pub async fn send(&mut self, msg: ServerMsg) {
-        self.send_with_payload(msg, &[]).await;
+        self.send_with_payloads(msg, &[]).await;
     }
 
-    /// Send a message followed by its payload bytes.
-    pub async fn send_with_payload(&mut self, msg: ServerMsg, payload: &[u8]) {
-        let payloads: &[&[u8]] = if payload.is_empty() { &[] } else { &[payload] };
+    /// Send a message followed by its payloads' bytes, in order.
+    pub async fn send_with_payloads(&mut self, msg: ServerMsg, payloads: &[&[u8]]) {
         self.writer
             .write_msg_with_payloads(&msg, payloads)
             .await
@@ -59,20 +58,22 @@ impl FakeServer {
     /// `StreamConfig` of a Single420 H.264 stream of this size.
     pub async fn accept(&mut self, width: u32, height: u32) {
         self.send(hello_ack(false)).await;
-        self.send(stream_config(width, height)).await;
+        self.send(stream_config(width, height, ChromaMode::Single420))
+            .await;
     }
 
-    /// Send one encoded picture as a `VideoFrame`.
-    pub async fn send_frame(&mut self, frame_id: u64, keyframe: bool, data: &[u8]) {
+    /// Send one encoded picture as a `VideoFrame`: the main stream's access
+    /// unit, and the aux stream's when the stream is `Dual420` (else empty).
+    pub async fn send_frame(&mut self, frame_id: u64, keyframe: bool, main: &[u8], aux: &[u8]) {
         let msg = ServerMsg::VideoFrame {
             frame_id,
             pts_us: frame_id * 16_667,
             keyframe,
             damage: vec![],
-            data_len: data.len() as u32,
-            aux_len: 0,
+            data_len: main.len() as u32,
+            aux_len: aux.len() as u32,
         };
-        self.send_with_payload(msg, data).await;
+        self.send_with_payloads(msg, &[main, aux]).await;
     }
 
     /// Drop the stream, as a dead link or an exiting server does.
@@ -98,11 +99,11 @@ pub fn hello_ack(headless: bool) -> ServerMsg {
     }
 }
 
-/// The `StreamConfig` of a Single420 H.264 stream of this size, unscaled.
-pub fn stream_config(width: u32, height: u32) -> ServerMsg {
+/// The `StreamConfig` of an H.264 stream of this size and kind, unscaled.
+pub fn stream_config(width: u32, height: u32, chroma: ChromaMode) -> ServerMsg {
     ServerMsg::StreamConfig {
         codec: Codec::H264,
-        chroma: ChromaMode::Single420,
+        chroma,
         pipeline: None,
         width,
         height,
