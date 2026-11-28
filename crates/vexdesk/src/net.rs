@@ -1,6 +1,7 @@
 //! The network and decode worker: run `gliff-server --stdio` over ssh, speak
-//! the protocol, decode the single 4:2:0 stream on the CPU and hand finished
-//! pictures to the window. Input flows the other way as `ClientMsg`s.
+//! the protocol, decode the stream on the CPU (4:4:4 sent as two 4:2:0
+//! streams, or a single 4:2:0 one) and hand finished pictures to the window.
+//! Input flows the other way as `ClientMsg`s.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -219,8 +220,8 @@ impl Config {
         if !sane(stream) || !sane(view) || scale_milli == 0 {
             bail!("server sent a stream of {stream:?} (view {view:?}, scale {scale_milli})");
         }
-        if chroma != ChromaMode::Single420 {
-            bail!("server sent {chroma:?}, but this viewer decodes only Single420");
+        if !matches!(chroma, ChromaMode::Dual420 | ChromaMode::Single420) {
+            bail!("server sent {chroma:?}, but this viewer decodes only Dual420 and Single420");
         }
         Ok(Self {
             geometry: Geometry {
@@ -230,6 +231,13 @@ impl Config {
             },
             chroma,
         })
+    }
+
+    /// A decoder for this stream: two decoders and the 4:4:4 recombine for
+    /// `Dual420`, one for `Single420`.
+    fn decoder(&self) -> Result<Decoder> {
+        let (w, h) = self.geometry.stream;
+        Decoder::new(self.chroma == ChromaMode::Dual420, w, h).context("video decoder")
     }
 
     /// Whether the coded stream changed, which needs a new decoder; a change
@@ -269,7 +277,9 @@ where
                 codecs: vec![Codec::H264],
                 max_width: MAX_STREAM.0,
                 max_height: MAX_STREAM.1,
-                chroma: vec![ChromaMode::Single420],
+                // 4:4:4 first, for sharp text; a server that cannot send it
+                // falls back to plain 4:2:0.
+                chroma: vec![ChromaMode::Dual420, ChromaMode::Single420],
                 features: features(),
             },
         })
@@ -319,8 +329,7 @@ where
         done = handshake => done?,
         _ = async { while input.recv().await.is_some() {} } => return Ok(()),
     };
-    let (w, h) = cfg.geometry.stream;
-    let mut decoder = Decoder::new(false, w, h).context("video decoder")?;
+    let mut decoder = cfg.decoder()?;
     tracing::info!(?cfg.geometry, headless, "connected");
     ui.send(UiEvent::Connected { headless });
 
@@ -495,7 +504,7 @@ where
                     (view_width, view_height),
                 )?;
                 if cfg.recodes(&next) {
-                    decoder = Decoder::new(false, width, height).context("video decoder")?;
+                    decoder = next.decoder()?;
                     in_decoder.clear();
                 }
                 cfg = next;
@@ -570,9 +579,14 @@ mod tests {
     const GERMAN: &str = "00000407";
 
     #[test]
-    fn a_stream_of_another_kind_is_refused() {
+    fn a_two_stream_or_single_stream_kind_is_accepted() {
+        assert!(Config::new((1920, 1080), ChromaMode::Dual420, 1000, (1920, 1080)).is_ok());
+        assert!(Config::new((1920, 1080), ChromaMode::Single420, 1000, (1920, 1080)).is_ok());
+    }
+
+    #[test]
+    fn a_native_444_stream_is_refused() {
         assert!(Config::new((1920, 1080), ChromaMode::Native444, 1000, (1920, 1080)).is_err());
-        assert!(Config::new((1920, 1080), ChromaMode::Dual420, 1000, (1920, 1080)).is_err());
     }
 
     #[test]
@@ -591,19 +605,58 @@ mod tests {
         assert!(a.recodes(&resized));
     }
 
-    /// A keyframe then a P frame of a flat grey picture, as gliff-server's
-    /// CPU path encodes them (Baseline, so the decoder returns each at once).
-    fn two_frames(width: u32, height: u32) -> [Vec<u8>; 2] {
+    /// `count` access units of the BGRA picture `bgra`, a keyframe first,
+    /// as gliff-server's CPU path encodes them (Baseline, so the decoder
+    /// returns each at once); `dual` makes the Dual420 pair.
+    fn encode(
+        width: u32,
+        height: u32,
+        dual: bool,
+        bgra: &[u8],
+        count: usize,
+    ) -> Vec<gliff_sw::EncodedFrame> {
         let settings = gliff_sw::EncoderSettings {
             width,
             height,
-            bitrate: 2_000_000,
+            bitrate: 8_000_000,
             framerate: 60,
         };
-        let mut encoder = gliff_sw::Encoder::new(settings, false).expect("encoder");
-        let grey = vec![0x80u8; (width * height * 4) as usize];
-        let mut encode = |key| encoder.encode_bgra(&grey, key).expect("encode").main;
-        [encode(true), encode(false)]
+        let mut encoder = gliff_sw::Encoder::new(settings, dual).expect("encoder");
+        (0..count)
+            .map(|i| encoder.encode_bgra(bgra, i == 0).expect("encode"))
+            .collect()
+    }
+
+    /// A flat grey picture.
+    fn grey(width: u32, height: u32) -> Vec<u8> {
+        vec![0x80u8; (width * height * 4) as usize]
+    }
+
+    /// One-pixel columns of red and blue: 4:4:4 keeps them apart, 4:2:0
+    /// averages each pair to purple.
+    fn red_blue_columns(width: u32, height: u32) -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|i| {
+                if (i % width).is_multiple_of(2) {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                }
+            })
+            .collect()
+    }
+
+    /// How far apart the red of neighbouring columns is, at worst, along the
+    /// middle row: near 255 for sharp columns, near 0 for blended ones.
+    fn worst_column_contrast(frame: &BgraFrame) -> u8 {
+        let w = frame.width as usize;
+        let row = &frame.pixels[w * 4 * (frame.height as usize / 2)..][..w * 4];
+        let red = |x: usize| row[x * 4 + 2];
+        (4..w - 4)
+            .step_by(2)
+            .map(|x| red(x).abs_diff(red(x + 1)))
+            .min()
+            .expect("a row of pixels")
     }
 
     /// Run `f` on a single-threaded runtime inside a `LocalSet`, as `spawn`
@@ -632,7 +685,10 @@ mod tests {
             assert_eq!(version, PROTOCOL_VERSION);
             assert_eq!(keymap, keymap_text("us"));
             assert_eq!(caps.codecs, vec![Codec::H264]);
-            assert_eq!(caps.chroma, vec![ChromaMode::Single420]);
+            assert_eq!(
+                caps.chroma,
+                vec![ChromaMode::Dual420, ChromaMode::Single420]
+            );
             assert_eq!((caps.max_width, caps.max_height), (3840, 2160));
 
             server.accept(320, 240).await;
@@ -642,8 +698,8 @@ mod tests {
             ));
             assert!(matches!(window.clipboard_request(), ToWin::Resync));
 
-            let [first, second] = two_frames(320, 240);
-            server.send_frame(1, true, &first).await;
+            let frames = encode(320, 240, false, &grey(320, 240), 2);
+            server.send_frame(1, true, &frames[0].main, &[]).await;
             assert!(matches!(
                 server.recv().await,
                 ClientMsg::FrameAck { frame_id: 1, .. }
@@ -661,7 +717,7 @@ mod tests {
             );
 
             // Once the window has taken a picture, the next one is announced.
-            server.send_frame(2, false, &second).await;
+            server.send_frame(2, false, &frames[1].main, &[]).await;
             assert!(matches!(
                 server.recv().await,
                 ClientMsg::FrameAck { frame_id: 2, .. }
@@ -673,6 +729,51 @@ mod tests {
             fake::ended(task)
                 .await
                 .expect("a dropped stream ends cleanly");
+        });
+    }
+
+    #[test]
+    fn a_dual420_stream_decodes_sharp_and_a_switch_to_single420_still_decodes() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.send(fake::hello_ack(false)).await;
+            server
+                .send(fake::stream_config(320, 240, ChromaMode::Dual420))
+                .await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            let columns = red_blue_columns(320, 240);
+            let dual = encode(320, 240, true, &columns, 1);
+            let aux = dual[0].aux.as_deref().expect("a Dual420 pair");
+            server.send_frame(1, true, &dual[0].main, aux).await;
+            assert!(matches!(
+                server.recv().await,
+                ClientMsg::FrameAck { frame_id: 1, .. }
+            ));
+            assert!(matches!(window.event().await, UiEvent::Frame));
+            let picture = window.take_picture().expect("a 4:4:4 picture");
+            let contrast = worst_column_contrast(&picture.bgra);
+            assert!(contrast > 200, "4:4:4 columns blurred: {contrast}");
+
+            // The server drops the aux stream on a slow link: the viewer
+            // decodes the single stream that follows, blurred as 4:2:0 is.
+            server
+                .send(fake::stream_config(320, 240, ChromaMode::Single420))
+                .await;
+            let single = encode(320, 240, false, &columns, 1);
+            server.send_frame(2, true, &single[0].main, &[]).await;
+            assert!(matches!(
+                server.recv().await,
+                ClientMsg::FrameAck { frame_id: 2, .. }
+            ));
+            assert!(matches!(window.event().await, UiEvent::Frame));
+            let picture = window.take_picture().expect("a 4:2:0 picture");
+            let contrast = worst_column_contrast(&picture.bgra);
+            assert!(contrast < 60, "4:2:0 columns came out sharp: {contrast}");
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
         });
     }
 
