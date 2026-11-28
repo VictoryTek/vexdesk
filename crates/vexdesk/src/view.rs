@@ -1,8 +1,6 @@
 //! Where the remote picture sits in the window, and the two maps that
 //! follow from it: window pixels to the remote's pointer space, and the
-//! picture's pixels onto the window's.
-
-use gliff_sw::BgraFrame;
+//! rectangle the picture is drawn into.
 
 /// The rectangle of the window the picture fills, in window pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,46 +43,15 @@ pub fn to_remote(fit: &Fit, stream: (u32, u32), scale_milli: u32, x: f64, y: f64
     )
 }
 
-/// Paint `frame` into `fit` of a `width` x `height` window buffer of `0RGB`
-/// pixels, nearest neighbour, and black everywhere else.
-pub fn draw(buf: &mut [u32], width: usize, height: usize, frame: Option<&BgraFrame>, fit: &Fit) {
-    buf.fill(0);
-    let Some(frame) = frame else {
-        return;
-    };
-    let (fw, fh) = (frame.width as usize, frame.height as usize);
-    if fw == 0 || fh == 0 || frame.pixels.len() < fw * fh * 4 || buf.len() < width * height {
-        return;
-    }
-    let x0 = (fit.x.round() as usize).min(width);
-    let y0 = (fit.y.round() as usize).min(height);
-    let x1 = ((fit.x + fit.w).round() as usize).min(width);
-    let y1 = ((fit.y + fit.h).round() as usize).min(height);
-    let (dw, dh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-    if dw == 0 || dh == 0 {
-        return;
-    }
-    let px = |sx: usize, sy: usize| -> u32 {
-        let i = (sy * fw + sx) * 4;
-        let b = &frame.pixels[i..i + 4];
-        u32::from_le_bytes([b[0], b[1], b[2], 0])
-    };
-    if (dw, dh) == (fw, fh) {
-        for dy in 0..dh {
-            let row = &mut buf[(y0 + dy) * width + x0..][..dw];
-            for (dx, out) in row.iter_mut().enumerate() {
-                *out = px(dx, dy);
-            }
-        }
-        return;
-    }
-    let xmap: Vec<usize> = (0..dw).map(|dx| dx * fw / dw).collect();
-    for dy in 0..dh {
-        let sy = dy * fh / dh;
-        let row = &mut buf[(y0 + dy) * width + x0..][..dw];
-        for (out, &sx) in row.iter_mut().zip(&xmap) {
-            *out = px(sx, sy);
-        }
+/// `fit` moved to whole window pixels, so a picture shown at its own size
+/// lands one picture pixel on one window pixel and is not blurred.
+pub fn snap(fit: &Fit) -> Fit {
+    let (x, y) = (fit.x.round(), fit.y.round());
+    Fit {
+        x,
+        y,
+        w: (fit.x + fit.w).round() - x,
+        h: (fit.y + fit.h).round() - y,
     }
 }
 
@@ -141,47 +108,24 @@ mod tests {
         assert_eq!(to_remote(&f, (100, 100), 1000, 199.0, 50.0), (100.0, 50.0));
     }
 
-    fn frame(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> BgraFrame {
-        let mut pixels = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                pixels.extend_from_slice(&f(x, y));
-            }
-        }
-        BgraFrame {
-            width: w,
-            height: h,
-            pixels,
-        }
+    #[test]
+    fn a_fit_is_snapped_to_whole_pixels() {
+        // A 1920x1080 picture in a 1921x1080 window sits half a pixel in.
+        let f = fit((1920, 1080), (1921, 1080)).unwrap();
+        assert_eq!(f.x, 0.5);
+        let s = snap(&f);
+        assert_eq!((s.x, s.y, s.w, s.h), (1.0, 0.0, 1920.0, 1080.0));
     }
 
     #[test]
-    fn an_exact_fit_copies_the_pixels() {
-        let fr = frame(2, 2, |x, y| [x as u8, y as u8, 7, 255]);
-        let f = fit((2, 2), (2, 2)).unwrap();
-        let mut buf = vec![0u32; 4];
-        draw(&mut buf, 2, 2, Some(&fr), &f);
-        // BGRA bytes [b, g, r, a] become 0x00RRGGBB.
-        assert_eq!(buf, [0x07_0000, 0x07_0001, 0x07_0100, 0x07_0101]);
-    }
-
-    #[test]
-    fn a_smaller_picture_is_enlarged_and_barred() {
-        // One red pixel (BGRA) into a 4x2 window: the 1x1 picture fills a 2x2
-        // block centred horizontally, black on either side.
-        let fr = frame(1, 1, |_, _| [0, 0, 255, 255]);
-        let f = fit((1, 1), (4, 2)).unwrap();
-        let mut buf = vec![1u32; 8];
-        draw(&mut buf, 4, 2, Some(&fr), &f);
-        let red = 0x00FF_0000;
-        assert_eq!(buf, [0, red, red, 0, 0, red, red, 0]);
-    }
-
-    #[test]
-    fn no_frame_is_a_black_window() {
-        let f = fit((2, 2), (2, 2)).unwrap();
-        let mut buf = vec![9u32; 4];
-        draw(&mut buf, 2, 2, None, &f);
-        assert_eq!(buf, [0; 4]);
+    fn a_scaled_fit_keeps_its_far_edge_on_a_whole_pixel() {
+        let s = snap(&Fit {
+            x: 10.4,
+            y: 0.6,
+            w: 99.3,
+            h: 50.2,
+        });
+        // The edges go to the nearest pixel: 10..110 and 1..51.
+        assert_eq!((s.x, s.y, s.w, s.h), (10.0, 1.0, 100.0, 50.0));
     }
 }

@@ -77,9 +77,10 @@ To build from source, see [docs/development.md](docs/development.md).
 against GNOME):
 video, mouse, keyboard, text clipboard and cursor. Super and Alt+Tab go to the
 remote; Shift+Esc gives the keyboard back to Windows and a click takes it
-again. It needs the Windows OpenSSH client (built into Windows 10 and 11), and
-ssh prompts for a password in the same console window, so run it from a
-terminal.
+again. It needs the Windows OpenSSH client (built into Windows 10 and 11).
+The viewer has no console window; for now ssh opens one of its own to ask for
+a password, until the prompt moves into the app. Errors show in the window, and the log is
+`%LOCALAPPDATA%\VexDesk\vexdesk.log`.
 
 Pushing a tag `win-v<version>` (say `win-v0.1.0`) builds and
 publishes `vexdesk-<version>-x86_64-windows.zip`. These tags are the viewer's own and

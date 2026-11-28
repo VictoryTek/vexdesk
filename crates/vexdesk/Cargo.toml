@@ -24,11 +24,25 @@ gliff-sw.workspace = true
 # opened with dlopen, which the Nix build sandbox (and a NixOS install) cannot
 # find. On Windows these features are no-ops.
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
-softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen"] }
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.37", default-features = false, features = ["x11"] }
+egui-wgpu = { version = "0.37", default-features = false, features = ["winit", "x11"] }
 
 # The layout table's test compiles each layout with real XKB data.
 [target.'cfg(unix)'.dev-dependencies]
 xkbcommon.workspace = true
+
+# One graphics backend per platform, and no GLES: on Linux its EGL loader would
+# bring Wayland libraries back in.
+[target.'cfg(windows)'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["std", "parking_lot", "wgsl", "dx12"]
+
+[target.'cfg(not(windows))'.dependencies.wgpu]
+version = "30"
+default-features = false
+features = ["std", "parking_lot", "wgsl", "vulkan"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
