@@ -2,9 +2,9 @@
 //! `gliff-server` over ssh, and sends the mouse and keyboard back.
 //!
 //! The app has no console: logs go to a file (see `log.rs`) and errors show
-//! in the window. Until the password prompt moves into the app, ssh still
-//! opens a console of its own to ask for one. Video is H.264 decoded on the
-//! CPU.
+//! in the window. ssh runs with no console either, so until the password
+//! prompt moves into the app it logs in with a key or an agent only (see
+//! `ssh.rs`). Video is H.264 decoded on the CPU.
 
 // No console window. Tests keep theirs, for their output.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
@@ -17,6 +17,7 @@ mod keys;
 mod layout;
 mod log;
 mod net;
+mod ssh;
 mod view;
 
 use std::collections::HashSet;

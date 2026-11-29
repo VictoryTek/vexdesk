@@ -1,0 +1,279 @@
+//! Start ssh for the session with no console window, and keep its stderr.
+//!
+//! The command is upstream's (`gliff_transport::ssh`, which stays as it is;
+//! ADR 0002) with two changes. ssh starts with `CREATE_NO_WINDOW`, and with
+//! `BatchMode=yes`: ssh still gets a console, just an invisible one, and a
+//! password prompt there would wait forever. So until the prompt moves into
+//! the app (#9, whose `SSH_ASKPASS` helper must drop `BatchMode`) the
+//! session needs a key or an agent, and without one ssh fails at once and
+//! says why.
+//!
+//! stderr carries ssh's own errors and gliff-server's log. Both go to the log
+//! file, and the last lines explain a failed connection in the window.
+
+use std::collections::VecDeque;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gliff_transport::SshTarget;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
+
+/// How many of ssh's last stderr lines explain a failure.
+const TAIL: usize = 3;
+/// How long a failed session waits for ssh's last words.
+const LAST_WORDS: Duration = Duration::from_secs(2);
+
+/// The running ssh: the session's stdio, and its stderr being read.
+pub struct Ssh {
+    /// Kills ssh when dropped.
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+    pub stderr: Stderr,
+}
+
+/// ssh's stderr, logged line by line as it comes, with the last lines kept.
+pub struct Stderr {
+    tail: Arc<Mutex<Tail>>,
+    reader: JoinHandle<()>,
+}
+
+impl Stderr {
+    /// `reason`, followed by the last lines ssh wrote before it ended.
+    pub async fn explain(self, reason: String) -> String {
+        let _ = tokio::time::timeout(LAST_WORDS, self.reader).await;
+        let tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        tail.explain(&reason)
+    }
+}
+
+/// Spawn ssh with `gliff-server --stdio` on the other end.
+pub fn spawn(target: &SshTarget) -> std::io::Result<Ssh> {
+    let mut cmd = command(target, host_key_checking_is_default(target));
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    no_window(cmd.as_std_mut());
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let tail = Arc::new(Mutex::new(Tail::default()));
+    let reader = tokio::spawn(read(stderr, tail.clone()));
+    Ok(Ssh {
+        child,
+        stdin,
+        stdout,
+        stderr: Stderr { tail, reader },
+    })
+}
+
+/// Log each line of `stderr` and keep the last ones, until it ends.
+/// Lines are bytes decoded leniently: on Windows some of ssh's errors come in
+/// the console's code page, not UTF-8.
+async fn read(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>) {
+    let mut stderr = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    while matches!(stderr.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+        let line = strip_ansi(String::from_utf8_lossy(&buf).trim_end());
+        tracing::info!(target: "vexdesk::ssh", "{line}");
+        tail.lock().unwrap_or_else(|e| e.into_inner()).push(&line);
+        buf.clear();
+    }
+}
+
+/// Upstream's ssh command, plus `BatchMode=yes` after the user's own
+/// options, so an `--ssh-arg=-oBatchMode=no` still wins (ssh keeps the first
+/// value it sees).
+fn command(target: &SshTarget, accept_new_host: bool) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-T")
+        .arg("-o")
+        .arg("Compression=no")
+        .arg("-o")
+        .arg("IPQoS=lowdelay")
+        .args(&target.ssh_args)
+        .arg("-o")
+        .arg("BatchMode=yes");
+    // No one to answer the host-key prompt: trust a host on first connect,
+    // as typing "yes" would. A changed key still fails.
+    if accept_new_host {
+        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    }
+    cmd.arg("--")
+        .arg(&target.host)
+        .arg(&target.server_bin)
+        .arg("--stdio")
+        .args(&target.server_args);
+    cmd
+}
+
+/// Whether ssh's effective StrictHostKeyChecking for this host is the default
+/// `ask`, i.e. neither ssh config nor ssh_args set it. As upstream's, but
+/// with no console window.
+fn host_key_checking_is_default(target: &SshTarget) -> bool {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-G")
+        .args(&target.ssh_args)
+        .arg("--")
+        .arg(&target.host)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    no_window(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l == "stricthostkeychecking ask")
+}
+
+/// Start a console program with no console window: the viewer has none
+/// for it to share, so Windows would open a new one.
+fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// The last few non-empty lines ssh wrote.
+#[derive(Default)]
+struct Tail(VecDeque<String>);
+
+impl Tail {
+    fn push(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        if self.0.len() == TAIL {
+            self.0.pop_front();
+        }
+        self.0.push_back(line.to_owned());
+    }
+
+    fn explain(&self, reason: &str) -> String {
+        std::iter::once(reason)
+            .chain(self.0.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// `line` without terminal colour codes (gliff-server's log has them).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // ESC [ parameters, ended by a letter.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ssh_never_prompts_but_the_users_options_come_first() {
+        let mut target = SshTarget::new("ana@machine");
+        target.ssh_args = vec!["-oBatchMode=no".into()];
+        let args = args(&command(&target, false));
+        let user = args.iter().position(|a| a == "-oBatchMode=no").unwrap();
+        let batch = args.iter().position(|a| a == "BatchMode=yes").unwrap();
+        assert_eq!(args[batch - 1], "-o");
+        assert!(user < batch);
+    }
+
+    #[test]
+    fn the_host_cannot_supply_ssh_options() {
+        let target = SshTarget::new("-oProxyCommand=touch /tmp/unwanted");
+        let args = args(&command(&target, true));
+        let host = args.iter().position(|a| *a == target.host).unwrap();
+        assert_eq!(args[host - 1], "--");
+        assert_eq!(args[host + 1..], ["gliff-server", "--stdio"]);
+    }
+
+    #[test]
+    fn a_new_host_key_is_accepted_only_when_asked() {
+        let target = SshTarget::new("ana@machine");
+        assert!(args(&command(&target, true)).contains(&"StrictHostKeyChecking=accept-new".into()));
+        assert!(!args(&command(&target, false))
+            .iter()
+            .any(|a| a.starts_with("StrictHostKeyChecking")));
+    }
+
+    #[test]
+    fn a_failure_is_explained_by_the_last_lines_ssh_wrote() {
+        let mut tail = Tail::default();
+        for line in [
+            "one",
+            "",
+            "two",
+            "  ",
+            "three",
+            "ssh: Could not resolve hostname x",
+        ] {
+            tail.push(line);
+        }
+        assert_eq!(
+            tail.explain("connection closed"),
+            "connection closed\ntwo\nthree\nssh: Could not resolve hostname x"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_that_is_not_utf8_does_not_stop_the_reading() {
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let stderr: &[u8] = b"first\r\nbad \xff\xfe line\nlast words\n";
+        read(stderr, tail.clone()).await;
+        assert_eq!(
+            tail.lock().unwrap().explain("closed"),
+            "closed\nfirst\nbad \u{fffd}\u{fffd} line\nlast words"
+        );
+    }
+
+    #[test]
+    fn with_nothing_from_ssh_the_reason_stands_alone() {
+        assert_eq!(
+            Tail::default().explain("connection closed"),
+            "connection closed"
+        );
+    }
+
+    #[test]
+    fn colour_codes_are_taken_out_of_the_servers_log() {
+        assert_eq!(
+            strip_ansi("\x1b[2m2026-11-29T04:34:16Z\x1b[0m \x1b[32m INFO\x1b[0m session up"),
+            "2026-11-29T04:34:16Z  INFO session up"
+        );
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+}
