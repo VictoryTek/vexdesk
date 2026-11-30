@@ -8,6 +8,8 @@ codec. Run it before merging changes to the video pipeline. See
 `docs/architecture.md` for the design and `docs/development.md` for the
 build and the testing tools.
 
+When reporting information to me, be extremely concise, using plain language and sacrifice grammar for the sake of concision.
+
 ## Agent skills
 
 ### Issue tracker
