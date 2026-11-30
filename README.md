@@ -81,7 +81,8 @@ again. It needs the Windows OpenSSH client (built into Windows 10 and 11).
 The viewer has no console window, so for now it logs in with an ssh key or
 agent only; a password prompt in the app comes later. With no address it
 opens on a start screen with an address bar; `vexdesk user@host` opens that
-Machine's tab, in the window already open if the app runs. Errors show in the tab, the Machines are kept in
+Machine's tab, in the window already open if the app runs. Errors show in
+the tab, the Machines are kept in
 `%APPDATA%\VexDesk\config.toml` (the Linux viewer's format), and the log is
 `%LOCALAPPDATA%\VexDesk\vexdesk.log`.
 

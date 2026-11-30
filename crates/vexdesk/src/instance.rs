@@ -171,12 +171,10 @@ mod imp {
         } = listener;
         rt.block_on(async move {
             loop {
-                if let Err(e) = server.connect().await {
-                    tracing::warn!("a launch could not reach the app: {e}");
-                    continue;
-                }
+                let connected = server.connect().await;
                 // A new pipe end for the next launch before this one is
-                // answered, so the pipe is never missing.
+                // answered, so the pipe is never missing. One that failed
+                // to connect is dropped, not reused.
                 let next = match ServerOptions::new().create(&path) {
                     Ok(next) => next,
                     Err(e) => {
@@ -185,6 +183,10 @@ mod imp {
                     }
                 };
                 let pipe = std::mem::replace(&mut server, next);
+                if let Err(e) = connected {
+                    tracing::warn!("a launch could not reach the app: {e}");
+                    continue;
+                }
                 match receive(pipe).await {
                     Ok(address) => on_open(address),
                     Err(e) => tracing::warn!("a launch sent nothing usable: {e}"),

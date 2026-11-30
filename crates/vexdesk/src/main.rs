@@ -4,10 +4,10 @@
 //! It opens on a start screen with an address bar, or on the tab of the
 //! Machine named on the command line, and connects again the Machines open
 //! when it last closed. A launch while the app runs hands its Machine to
-//! the open window and exits (see `instance.rs`). The Machines model (`machines.rs`) owns the tabs and
-//! the config file; this file runs the window and a worker per running
-//! Session. Background tabs keep streaming; only the shown one gets the
-//! keys, the pointer and the local clipboard.
+//! the open window and exits (see `instance.rs`). The Machines model
+//! (`machines.rs`) owns the tabs and the config file; this file runs the
+//! window and a worker per running Session. Background tabs keep streaming;
+//! only the shown one gets the keys, the pointer and the local clipboard.
 //!
 //! The app has no console: logs go to a file (see `log.rs`) and errors show
 //! in the tab. ssh runs with no console either, so until the password
