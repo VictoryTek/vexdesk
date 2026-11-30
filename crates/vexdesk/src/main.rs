@@ -81,7 +81,6 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    log::init();
     match run() {
         Ok(code) => code,
         Err(e) => {
@@ -122,15 +121,18 @@ fn run() -> anyhow::Result<ExitCode> {
     // only needs help or a usage line shows it itself.
     let listener = match &cli {
         Ok(cli) => match instance::claim(&instance::app_name(), cli.host.as_deref()) {
-            Ok(instance::Claim::First(listener)) => Some(listener),
+            Ok(instance::Claim::First(listener)) => Ok(Some(listener)),
             Ok(instance::Claim::Handed) => return Ok(ExitCode::SUCCESS),
-            Err(e) => {
-                tracing::warn!("cannot reach or become the running app: {e}");
-                None
-            }
+            Err(e) => Err(e),
         },
-        Err(_) => None,
+        Err(_) => Ok(None),
     };
+    // Not before: a launch that hands over would empty the running app's log.
+    log::init();
+    let listener = listener.unwrap_or_else(|e| {
+        tracing::warn!("cannot reach or become the running app: {e}");
+        None
+    });
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     // winit's raw keyboard registration makes Windows skip the shortcut hook
     // while the window has focus, and the viewer has no use for device events.
