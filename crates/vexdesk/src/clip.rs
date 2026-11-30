@@ -144,16 +144,33 @@ pub struct Bridge {
     last_serial: Cell<u32>,
     /// The serial of the remote's current text offer, if it has one.
     remote_serial: Cell<Option<u32>>,
+    /// The Machine is on screen. Only then is the local clipboard offered,
+    /// as the Linux Viewer does.
+    shown: Cell<bool>,
 }
 
 impl Bridge {
-    pub fn new(transfers: Transfers, win: WinTx) -> Self {
+    pub fn new(transfers: Transfers, win: WinTx, shown: bool) -> Self {
         Self {
             transfers,
             win,
             local_serial: Rc::new(Cell::new(None)),
             last_serial: Cell::new(0),
             remote_serial: Cell::new(None),
+            shown: Cell::new(shown),
+        }
+    }
+
+    /// The Machine's tab was shown or left. Shown, it is offered the
+    /// clipboard as it is now; left, it loses the offer.
+    pub fn set_shown(&self, shown: bool) {
+        if self.shown.replace(shown) == shown {
+            return;
+        }
+        if shown {
+            self.resync();
+        } else {
+            self.offer_local(false);
         }
     }
 
@@ -225,32 +242,36 @@ impl Bridge {
         });
     }
 
+    /// Offer the local text, or withdraw the offer, replacing the last one.
+    fn offer_local(&self, text: bool) {
+        self.revoke_local();
+        let serial = self.last_serial.get().wrapping_add(1);
+        self.last_serial.set(serial);
+        if text {
+            self.local_serial.set(Some(serial));
+        }
+        // An empty offer withdraws the previous one.
+        let mime_types = if text {
+            forwardable_mimes(&[TEXT_MIME.to_string()])
+        } else {
+            Vec::new()
+        };
+        let transfers = self.transfers.clone();
+        tokio::task::spawn_local(async move {
+            let _ = transfers
+                .send(ClipboardMsg::Offer {
+                    serial,
+                    mime_types,
+                    files: Vec::new(),
+                })
+                .await;
+        });
+    }
+
     pub fn on_win(&self, event: FromWin) {
         match event {
-            FromWin::Local { text } => {
-                self.revoke_local();
-                let serial = self.last_serial.get().wrapping_add(1);
-                self.last_serial.set(serial);
-                if text {
-                    self.local_serial.set(Some(serial));
-                }
-                // An empty offer withdraws the previous one.
-                let mime_types = if text {
-                    forwardable_mimes(&[TEXT_MIME.to_string()])
-                } else {
-                    Vec::new()
-                };
-                let transfers = self.transfers.clone();
-                tokio::task::spawn_local(async move {
-                    let _ = transfers
-                        .send(ClipboardMsg::Offer {
-                            serial,
-                            mime_types,
-                            files: Vec::new(),
-                        })
-                        .await;
-                });
-            }
+            FromWin::Local { text } if self.shown.get() => self.offer_local(text),
+            FromWin::Local { .. } => self.revoke_local(),
             FromWin::Paste { serial, reply } => {
                 if self.remote_serial.get() != Some(serial) {
                     let _ = reply.send(Err("the offer was replaced".into()));
@@ -695,7 +716,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, _out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             bridge.on_win(FromWin::Local { text: true });
             assert_eq!(bridge.local_serial.get(), Some(1));
             bridge.on_peer(
@@ -724,7 +745,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, _out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             bridge.on_peer(
                 ClipboardMsg::Offer {
                     serial: 3,
@@ -750,7 +771,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, mut out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             bridge.on_win(FromWin::Local { text: true });
             let (m, _) = out_rx.recv().await.unwrap();
             match m {
@@ -785,7 +806,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, mut out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             bridge.on_win(FromWin::Local { text: true });
             let _offer = out_rx.recv().await.unwrap();
             // Stale serial.
@@ -820,7 +841,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, mut out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             bridge.on_win(FromWin::Local { text: true });
             let _offer = out_rx.recv().await.unwrap();
             bridge.on_peer(
@@ -855,7 +876,7 @@ mod tests {
             let (out, mut out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
             let transfers = Transfers::new(out, Side::Client);
-            let bridge = Bridge::new(transfers.clone(), win);
+            let bridge = Bridge::new(transfers.clone(), win, true);
             bridge.on_peer(
                 ClipboardMsg::Offer {
                     serial: 5,
@@ -900,7 +921,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, _out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             let (reply, answer) = channel();
             bridge.on_win(FromWin::Paste { serial: 1, reply });
             assert!(answer.try_recv().unwrap().is_err());

@@ -21,7 +21,6 @@ use gliff_transport::{Framed, SshTarget};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
-use winit::event_loop::EventLoopProxy;
 
 use crate::clip::{Bridge, FromWin, WinTx};
 use crate::cursor::{payload_fits, CursorShape};
@@ -73,8 +72,6 @@ pub enum UiEvent {
     },
     /// A line for the tab, or `None` to clear it.
     Notice(Option<String>),
-    /// The release hotkey was pressed: the keyboard is Windows' again.
-    GrabReleased,
     /// The worker ended, with the reason if it failed.
     Closed(Option<String>),
 }
@@ -82,7 +79,7 @@ pub enum UiEvent {
 /// Where the worker's events go: the window's event loop, or a test's channel.
 #[derive(Clone)]
 enum Sink {
-    Window(EventLoopProxy<UiEvent>),
+    Window(Arc<dyn Fn(UiEvent) + Send + Sync>),
     #[cfg(test)]
     Recorder(tokio::sync::mpsc::UnboundedSender<UiEvent>),
 }
@@ -90,9 +87,7 @@ enum Sink {
 impl Sink {
     fn send(&self, event: UiEvent) {
         match self {
-            Sink::Window(proxy) => {
-                let _ = proxy.send_event(event);
-            }
+            Sink::Window(send) => send(event),
             #[cfg(test)]
             Sink::Recorder(tx) => {
                 let _ = tx.send(event);
@@ -113,8 +108,11 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(proxy: EventLoopProxy<UiEvent>) -> (Self, Slot, Arc<AtomicBool>, CursorSlot) {
-        Self::with_sink(Sink::Window(proxy))
+    /// A `Ui` whose events go to the window by `send`.
+    pub fn new(
+        send: impl Fn(UiEvent) + Send + Sync + 'static,
+    ) -> (Self, Slot, Arc<AtomicBool>, CursorSlot) {
+        Self::with_sink(Sink::Window(Arc::new(send)))
     }
 
     /// A `Ui` with no window: its events go to `events`.
@@ -164,10 +162,12 @@ impl Ui {
     }
 }
 
-/// The session's two ends of the clipboard thread.
+/// The session's two ends of the clipboard thread, and whether its tab is
+/// shown, which decides if the local clipboard is offered.
 pub struct ClipLink {
     pub events: UnboundedReceiver<FromWin>,
     pub win: WinTx,
+    pub shown: watch::Receiver<bool>,
 }
 
 /// Run the worker on its own thread. It ends when the connection does, or
@@ -353,7 +353,12 @@ where
     });
     // Clipboard transfers write through the same channel, in chunks.
     let (clip_out_tx, mut clip_out_rx) = outbound_channel();
-    let bridge = Bridge::new(Transfers::new(clip_out_tx, Side::Client), clip.win.clone());
+    let shown = *clip.shown.borrow_and_update();
+    let bridge = Bridge::new(
+        Transfers::new(clip_out_tx, Side::Client),
+        clip.win.clone(),
+        shown,
+    );
     {
         let out_tx = out_tx.clone();
         tokio::task::spawn_local(async move {
@@ -365,10 +370,13 @@ where
         });
     }
     // Whatever changed on the clipboard before the session was up is stale:
-    // ask for its state as it is now.
+    // ask for its state as it is now, if the tab is shown.
     while clip.events.try_recv().is_ok() {}
-    bridge.resync();
+    if shown {
+        bridge.resync();
+    }
     let mut clip_open = true;
+    let mut shown_open = true;
     let mut layout_open = true;
     // The window's input joins the same channel. When the window closes its
     // end, the session is over.
@@ -415,6 +423,13 @@ where
                 match event {
                     Some(event) => bridge.on_win(event),
                     None => clip_open = false,
+                }
+                continue;
+            }
+            changed = clip.shown.changed(), if shown_open => {
+                match changed {
+                    Ok(()) => bridge.set_shown(*clip.shown.borrow_and_update()),
+                    Err(_) => shown_open = false,
                 }
                 continue;
             }
@@ -702,7 +717,7 @@ mod tests {
                 window.event().await,
                 UiEvent::Connected { headless: false }
             ));
-            assert!(matches!(window.clipboard_request(), ToWin::Resync));
+            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
 
             let frames = encode(320, 240, false, &grey(320, 240), 2);
             server.send_frame(1, true, &frames[0].main, &[]).await;
@@ -844,6 +859,43 @@ mod tests {
             };
             assert_eq!(keymap, keymap_text("de"));
             assert!(matches!(window.event().await, UiEvent::Notice(None)));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    /// Whether `msg` offers the remote text (else it withdraws the offer).
+    fn offers_text(msg: &ClientMsg) -> bool {
+        match msg {
+            ClientMsg::ClipboardOffer { mime_types, .. } => !mime_types.is_empty(),
+            other => panic!("expected a clipboard offer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_local_copy_is_offered_to_the_shown_machine_only() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            window.set_shown(false);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            // A copy while another tab is shown goes nowhere.
+            window.copy(true);
+            server.send(ServerMsg::Ping { t: 1 }).await;
+            assert!(matches!(server.recv().await, ClientMsg::Pong { t: 1 }));
+
+            // Once shown, the clipboard as it is now is offered.
+            window.set_shown(true);
+            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
+            window.copy(true);
+            assert!(offers_text(&server.recv().await));
+
+            // Shown no more, the offer is withdrawn.
+            window.set_shown(false);
+            assert!(!offers_text(&server.recv().await));
 
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");

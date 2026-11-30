@@ -2,9 +2,11 @@
 //! `gliff-server` over ssh, and sends the mouse and keyboard back.
 //!
 //! It opens on a start screen with an address bar, or on the tab of the
-//! Machine named on the command line. The Machines model (`machines.rs`)
-//! owns the tabs and the config file; this file runs the window and the one
-//! Session's worker.
+//! Machine named on the command line, and connects again the Machines open
+//! when it last closed. The Machines model (`machines.rs`) owns the tabs and
+//! the config file; this file runs the window and a worker per running
+//! Session. Background tabs keep streaming; only the shown one gets the
+//! keys, the pointer and the local clipboard.
 //!
 //! The app has no console: logs go to a file (see `log.rs`) and errors show
 //! in the tab. ssh runs with no console either, so until the password
@@ -113,14 +115,14 @@ fn fatal(reason: &str) {
 }
 
 fn run() -> anyhow::Result<ExitCode> {
-    let event_loop = EventLoop::<UiEvent>::with_user_event().build()?;
+    let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     // winit's raw keyboard registration makes Windows skip the shortcut hook
     // while the window has focus, and the viewer has no use for device events.
     event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let grab = {
         let proxy = event_loop.create_proxy();
         Grab::install(move || {
-            let _ = proxy.send_event(UiEvent::GrabReleased);
+            let _ = proxy.send_event(AppEvent::GrabReleased);
         })
     };
     let (layout_tx, _) = tokio::sync::watch::channel(layout::current());
@@ -129,23 +131,21 @@ fn run() -> anyhow::Result<ExitCode> {
         proxy: event_loop.create_proxy(),
         options: Options::default(),
         machines: Machines::load(machines::config_in(std::env::var_os("APPDATA"))),
-        session: None,
-        headless: false,
+        sessions: Vec::new(),
+        next_id: 0,
+        on_screen: None,
+        grab_for: None,
+        stopping: Vec::new(),
         window: None,
         gui: None,
-        geometry: None,
         cursor: None,
-        remote_cursor: None,
         pressed: HashSet::new(),
         resize_due: None,
-        last_resize: None,
         usage: None,
         failed: false,
         fatal: None,
         grab,
         released: false,
-        connected: false,
-        notice: None,
         layout: layout_tx,
     };
     match Cli::try_parse() {
@@ -155,9 +155,13 @@ fn run() -> anyhow::Result<ExitCode> {
                 server_args: cli.server_args,
                 ssh_args: cli.ssh_args,
             };
+            for machine in app.machines.restore() {
+                app.start(machine);
+            }
             if let Some(host) = cli.host {
                 app.connect(&host);
             }
+            app.sync_shown();
         }
         // No console to print to: the window shows what clap would have,
         // help and version included.
@@ -168,13 +172,18 @@ fn run() -> anyhow::Result<ExitCode> {
     }
 
     event_loop.run_app(&mut app)?;
-    // The window is gone: the worker sees its input close, says Bye and ends.
-    // The hook holds a sender of its own, which would keep it open.
+    // The window is gone: each worker sees its input close, says Bye and
+    // ends. The hook holds a sender of its own, which would keep one open.
     app.grab.set_input(None);
-    if let Some(mut session) = app.session.take() {
+    for session in &mut app.sessions {
         drop(session.input.take());
+    }
+    for session in std::mem::take(&mut app.sessions) {
         let _ = session.worker.join();
         session.clip.shutdown();
+    }
+    for worker in app.stopping.drain(..) {
+        let _ = worker.join();
     }
     if let Some(reason) = app.fatal {
         anyhow::bail!(reason);
@@ -194,8 +203,19 @@ struct Options {
     ssh_args: Vec<String>,
 }
 
-/// The running Session's handles.
+/// What reaches the window from other threads.
+enum AppEvent {
+    /// News from the Session with this id.
+    Session(u64, UiEvent),
+    /// The release hotkey was pressed: the keyboard is Windows' again.
+    GrabReleased,
+}
+
+/// A running Session's handles and what the window knows of it.
 struct Session {
+    /// Tells this Session's events from those of an earlier one with the
+    /// same Machine.
+    id: u64,
     machine: String,
     /// Closed (taken) to end the Session.
     input: Option<UnboundedSender<ClientMsg>>,
@@ -205,6 +225,20 @@ struct Session {
     cursor_slot: CursorSlot,
     worker: std::thread::JoinHandle<()>,
     clip: clip::ClipHandle,
+    /// Whether its tab is on screen, which the clipboard follows.
+    shown: watch::Sender<bool>,
+    /// The geometry its newest picture taken was encoded under.
+    geometry: Option<Geometry>,
+    /// Its video already draws the remote cursor, so the window shows none
+    /// of its own unless the server sends a usable shape.
+    headless: bool,
+    /// The remote's cursor, shown while the pointer is over the picture.
+    remote_cursor: Option<RemoteCursor>,
+    /// The Session is up, so keys have somewhere to go.
+    connected: bool,
+    /// A line from the Session for the user (an unknown keyboard layout).
+    notice: Option<String>,
+    last_resize: Option<(u32, u32, u32)>,
 }
 
 /// What the pointer looks like over the picture.
@@ -217,25 +251,27 @@ enum RemoteCursor {
 }
 
 struct App {
-    proxy: EventLoopProxy<UiEvent>,
+    proxy: EventLoopProxy<AppEvent>,
     options: Options,
     machines: Machines,
-    session: Option<Session>,
-    /// The session's video already draws the remote cursor, so the window
-    /// shows none of its own unless the server sends a usable shape.
-    headless: bool,
+    /// Every running Session, shown or in the background.
+    sessions: Vec<Session>,
+    next_id: u64,
+    /// The Machine the window last showed: its Session has the pressed keys,
+    /// the grab and the clipboard. `sync_shown` brings it up to the model.
+    on_screen: Option<String>,
+    /// The Session the shortcut hook sends keys to.
+    grab_for: Option<u64>,
+    /// Workers of stopped Sessions, sending their Bye, waited for at exit.
+    stopping: Vec<std::thread::JoinHandle<()>>,
     window: Option<Arc<Window>>,
     gui: Option<Gui>,
-    /// The geometry the picture on screen was encoded under.
-    geometry: Option<Geometry>,
     /// The pointer in window pixels, for the mapping to the remote.
     cursor: Option<PhysicalPosition<f64>>,
-    /// The remote's cursor, shown while the pointer is over the picture.
-    remote_cursor: Option<RemoteCursor>,
-    /// Keys the remote believes are down, released when focus is lost.
+    /// Keys the shown Session believes are down, released when focus is lost
+    /// or another tab is shown.
     pressed: HashSet<u32>,
     resize_due: Option<Instant>,
-    last_resize: Option<(u32, u32, u32)>,
     /// What the command line was missing, shown instead of everything else.
     usage: Option<String>,
     /// The app ends with a failure status.
@@ -246,27 +282,38 @@ struct App {
     /// The user gave the keyboard back with the release hotkey; a click in
     /// the window takes it again.
     released: bool,
-    /// The session is up, so keys have somewhere to go.
-    connected: bool,
-    /// A line from the session for the user (an unknown keyboard layout).
-    notice: Option<String>,
-    /// The window's Windows keyboard layout, which the session follows.
+    /// The window's Windows keyboard layout, which the Sessions follow.
     layout: watch::Sender<String>,
 }
 
 impl App {
+    /// The Session on screen, if it runs.
+    fn shown_session(&self) -> Option<&Session> {
+        let machine = self.on_screen.as_deref()?;
+        self.sessions.iter().find(|s| s.machine == machine)
+    }
+
+    fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    /// Send to the Session on screen.
     fn send(&self, msg: ClientMsg) {
-        if let Some(tx) = self.session.as_ref().and_then(|s| s.input.as_ref()) {
+        if let Some(tx) = self.shown_session().and_then(|s| s.input.as_ref()) {
             let _ = tx.send(msg);
         }
     }
 
-    /// The running Session's Machine is on screen, so the picture, pointer
-    /// and keys are its.
+    /// A running Session is on screen, so the picture, pointer and keys are
+    /// its.
     fn on_session(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| self.machines.shown() == Some(s.machine.as_str()))
+        self.shown_session().is_some()
+    }
+
+    fn redraw_soon(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 
     /// Where the picture may go: the window below the tab bar, as its top
@@ -284,10 +331,10 @@ impl App {
         (top, (size.width, size.height.saturating_sub(top as u32)))
     }
 
-    /// Where the picture sits in the window, once one says how the stream
-    /// is laid out.
+    /// Where the shown picture sits in the window, once one says how the
+    /// stream is laid out.
     fn fit(&self) -> Option<view::Fit> {
-        let g = self.geometry?;
+        let g = self.shown_session()?.geometry?;
         let (top, area) = self.picture_area();
         let mut fit = view::fit(g.view, area)?;
         fit.y += top;
@@ -297,10 +344,10 @@ impl App {
     /// The window point as a remote pointer position, or `None` when the
     /// picture is not under it.
     fn to_remote(&self, p: PhysicalPosition<f64>) -> Option<(f64, f64)> {
-        if !self.on_session() || p.y < self.picture_area().0 {
+        if p.y < self.picture_area().0 {
             return None;
         }
-        let g = self.geometry?;
+        let g = self.shown_session()?.geometry?;
         let fit = self.fit()?;
         Some(view::to_remote(&fit, g.stream, g.scale_milli, p.x, p.y))
     }
@@ -308,15 +355,10 @@ impl App {
     /// Connect to `address`, from the address bar, the command line or a
     /// tab, and show its tab.
     fn connect(&mut self, address: &str) {
-        let Some(machine) = self.machines.connect(address) else {
-            self.update_title();
-            return;
-        };
-        self.start(machine);
-        self.update_title();
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        if let Some(machine) = self.machines.connect(address) {
+            self.start(machine);
         }
+        self.sync_shown();
     }
 
     /// Start a Session for `machine`, whose tab the model has opened.
@@ -325,27 +367,40 @@ impl App {
         target.server_bin = self.options.server_bin.clone();
         target.server_args = self.options.server_args.clone();
         target.ssh_args = self.options.ssh_args.clone();
-        let (ui, slot, notified, cursor_slot) = Ui::new(self.proxy.clone());
+        let id = self.next_id;
+        self.next_id += 1;
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let (ui, slot, notified, cursor_slot) = Ui::new(move |event| {
+            let proxy = proxy.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = proxy.send_event(AppEvent::Session(id, event));
+        });
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
         let (clip_events_tx, clip_events_rx) = tokio::sync::mpsc::unbounded_channel();
         let clip = clip::start(clip_events_tx);
+        let (shown, shown_rx) = watch::channel(self.on_screen.as_deref() == Some(&*machine));
         let link = net::ClipLink {
             events: clip_events_rx,
             win: clip.win.clone(),
+            shown: shown_rx,
         };
         match net::spawn(target, ui, input_rx, link, self.layout.subscribe()) {
-            Ok(worker) => {
-                self.grab.set_input(Some(input_tx.clone()));
-                self.session = Some(Session {
-                    machine,
-                    input: Some(input_tx),
-                    slot,
-                    notified,
-                    cursor_slot,
-                    worker,
-                    clip,
-                });
-            }
+            Ok(worker) => self.sessions.push(Session {
+                id,
+                machine,
+                input: Some(input_tx),
+                slot,
+                notified,
+                cursor_slot,
+                worker,
+                clip,
+                shown,
+                geometry: None,
+                headless: false,
+                remote_cursor: None,
+                connected: false,
+                notice: None,
+                last_resize: None,
+            }),
             Err(e) => {
                 clip.shutdown();
                 let reason = format!("Cannot connect to {machine}:\ncannot start: {e}");
@@ -355,15 +410,38 @@ impl App {
         }
     }
 
-    /// The Session's worker has ended: its tab keeps the reason.
-    fn ended(&mut self, reason: Option<String>) {
-        let Some(mut session) = self.session.take() else {
+    /// End `machine`'s Session by the user's hand; its tab stays.
+    fn stop(&mut self, machine: &str) {
+        if !self.machines.stop(machine) {
+            return;
+        }
+        if let Some(at) = self.sessions.iter().position(|s| s.machine == machine) {
+            let session = self.sessions.remove(at);
+            if let Some(tx) = &session.input {
+                let _ = tx.send(ClientMsg::Bye);
+            }
+            self.drop_session(session, true);
+        }
+        self.sync_shown();
+    }
+
+    /// Remove `machine`'s tab, which is not running.
+    fn forget(&mut self, machine: &str) {
+        if self.machines.forget(machine) {
+            self.sync_shown();
+        }
+    }
+
+    /// The Session `id`'s worker has ended: its tab keeps the reason.
+    fn ended(&mut self, id: u64, reason: Option<String>) {
+        let Some(at) = self.sessions.iter().position(|s| s.id == id) else {
             return;
         };
+        let session = self.sessions.remove(at);
         let machine = &session.machine;
         let reason_given = reason.is_some();
         let message = match reason {
-            Some(reason) if self.connected => {
+            Some(reason) if session.connected => {
                 format!("The session with {machine} ended:\n{reason}")
             }
             Some(reason) => format!("Cannot connect to {machine}:\n{reason}"),
@@ -372,24 +450,88 @@ impl App {
         tracing::error!("{message}");
         self.machines.set_status(machine, Status::Failed(message));
         self.failed |= reason_given;
-        self.connected = false;
-        self.grab.set_input(None);
-        drop(session.input.take());
         // The worker has nothing left to do but finish; it is not waited for.
-        session.clip.shutdown();
-        self.pressed.clear();
-        self.geometry = None;
-        self.headless = false;
-        self.notice = None;
-        self.remote_cursor = None;
-        if let Some(gui) = &mut self.gui {
-            gui.clear_picture();
+        self.drop_session(session, false);
+        self.sync_shown();
+    }
+
+    /// Let go of a Session taken out of `sessions`: its keys, its input, its
+    /// clipboard thread and its picture.
+    fn drop_session(&mut self, mut session: Session, wait: bool) {
+        if self.on_screen.as_deref() == Some(&*session.machine) {
+            if let Some(tx) = &session.input {
+                for keycode in self.pressed.drain() {
+                    let _ = tx.send(ClientMsg::Key {
+                        keycode,
+                        pressed: false,
+                    });
+                }
+            }
         }
+        if self.grab_for == Some(session.id) {
+            self.grab.set_input(None);
+            self.grab_for = None;
+        }
+        drop(session.input.take());
+        session.clip.shutdown();
+        if wait {
+            self.stopping.push(session.worker);
+        }
+        if let Some(gui) = &mut self.gui {
+            gui.clear_picture(&session.machine);
+        }
+    }
+
+    /// Bring the window up to the tab the model shows: the keys, the grab,
+    /// the clipboard, the picture, the cursor and the title follow it.
+    fn sync_shown(&mut self) {
+        let now = self.machines.shown().map(str::to_owned);
+        if now != self.on_screen {
+            // Keys held down belong to the tab being left.
+            self.release_keys();
+            self.on_screen = now;
+            for s in &self.sessions {
+                let shown = self.on_screen.as_deref() == Some(&*s.machine);
+                s.shown
+                    .send_if_modified(|was| std::mem::replace(was, shown) != shown);
+            }
+            if let Some(id) = self.shown_session().map(|s| s.id) {
+                self.take_frame(id);
+            }
+        }
+        let shown = self.shown_session().map(|s| (s.id, s.input.clone()));
+        if self.grab_for != shown.as_ref().map(|s| s.0) {
+            self.grab_for = shown.as_ref().map(|s| s.0);
+            self.grab.set_input(shown.and_then(|s| s.1));
+        }
+        self.grab_if_ready();
         self.show_cursor_at(self.cursor);
         self.update_title();
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        self.redraw_soon();
+    }
+
+    /// Show Session `id`'s newest picture, if one waits.
+    fn take_frame(&mut self, id: u64) {
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        session.notified.store(false, Ordering::Release);
+        let next = session
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(p) = next else {
+            return;
+        };
+        if let Some(gui) = &mut self.gui {
+            gui.set_picture(&session.machine, &p.bgra);
         }
+        // The first picture puts the remote's cursor over it.
+        if session.geometry.replace(p.geometry).is_none() {
+            self.show_cursor_at(self.cursor);
+        }
+        self.redraw_soon();
     }
 
     fn redraw(&mut self) {
@@ -403,7 +545,10 @@ impl App {
             (Some(usage), _) => Body::Message(usage),
             (None, None) => Body::Start,
             (None, Some(Status::Failed(message))) => Body::Message(message),
-            (None, Some(_)) => match fit {
+            (None, Some(Status::Stopped)) => {
+                Body::Message("Not connected. Click the tab to connect.")
+            }
+            (None, Some(Status::Connecting | Status::Connected)) => match fit {
                 Some(fit) => Body::Picture(fit),
                 None => {
                     connecting = format!("Connecting to {}…", shown.unwrap_or_default());
@@ -414,48 +559,46 @@ impl App {
         let scene = Scene {
             tabs: self.machines.tabs().collect(),
             shown,
-            // One Session at a time, for now.
-            add: !self.machines.running(),
             body,
         };
         let action = gui.paint(window, scene);
         match action {
             Some(Action::Connect(address)) => self.connect(&address),
             Some(Action::StartScreen) => {
-                self.release_keys();
-                self.grab.set_active(false);
                 self.machines.show(None);
-                self.update_title();
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
+                self.sync_shown();
             }
+            Some(Action::Stop(machine)) => self.stop(&machine),
+            Some(Action::Forget(machine)) => self.forget(&machine),
             None => {}
         }
     }
 
-    /// Show the remote's cursor over the picture. A shape that cannot be
-    /// shown gives the ordinary arrow, or no cursor when the video carries it.
-    fn take_cursor(&mut self, event_loop: &ActiveEventLoop, shape: &cursor::CursorShape) {
+    /// Keep Session `id`'s cursor shape. One that cannot be shown gives the
+    /// ordinary arrow, or no cursor when the video carries it.
+    fn take_cursor(&mut self, event_loop: &ActiveEventLoop, id: u64, shape: &cursor::CursorShape) {
         let custom = cursor::to_rgba(shape).and_then(|c| {
             CustomCursor::from_rgba(c.pixels, c.width, c.height, c.hot_x, c.hot_y).ok()
         });
-        self.remote_cursor = Some(match custom {
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        session.remote_cursor = Some(match custom {
             Some(source) => RemoteCursor::Shape(event_loop.create_custom_cursor(source)),
-            None if self.headless => RemoteCursor::Hidden,
+            None if session.headless => RemoteCursor::Hidden,
             None => RemoteCursor::Arrow,
         });
         self.show_cursor_at(self.cursor);
     }
 
-    /// The remote's cursor over the picture, the arrow anywhere else (the
-    /// tab bar, the start screen).
+    /// The shown remote's cursor over the picture, the arrow anywhere else
+    /// (the tab bar, the start screen).
     fn show_cursor_at(&self, p: Option<PhysicalPosition<f64>>) {
         let Some(w) = &self.window else {
             return;
         };
         let over_picture = p.is_none_or(|p| self.to_remote(p).is_some());
-        let look = match &self.remote_cursor {
+        let look = match self.shown_session().and_then(|s| s.remote_cursor.as_ref()) {
             Some(look) if over_picture => look.clone(),
             _ => RemoteCursor::Arrow,
         };
@@ -472,11 +615,10 @@ impl App {
         }
     }
 
-    /// Start grabbing the keyboard if the session is up and on screen, the
-    /// user has not given the keyboard back, and the window has the focus.
+    /// Start grabbing the keyboard if the shown Session is up, the user has
+    /// not given the keyboard back, and the window has the focus.
     fn grab_if_ready(&self) {
-        if self.connected
-            && self.on_session()
+        if self.shown_session().is_some_and(|s| s.connected)
             && !self.released
             && self.window.as_ref().is_some_and(|w| w.has_focus())
         {
@@ -492,7 +634,7 @@ impl App {
         if self.released && self.on_session() {
             title.push_str(" (keys released, click to capture)");
         }
-        if let Some(notice) = self.notice.as_ref().filter(|_| self.on_session()) {
+        if let Some(notice) = self.shown_session().and_then(|s| s.notice.as_ref()) {
             title.push_str(" - ");
             title.push_str(notice);
         }
@@ -514,7 +656,7 @@ impl App {
         }
     }
 
-    /// Tell the session if the Windows keyboard layout has changed. Windows
+    /// Tell the Sessions if the Windows keyboard layout has changed. Windows
     /// switches it on the window's thread, so it is read here.
     fn follow_layout(&self) {
         let now = layout::current();
@@ -527,7 +669,8 @@ impl App {
         });
     }
 
-    /// Tell the server the size the picture may fill.
+    /// Tell every Session's server the size the picture may fill, so a tab
+    /// switch finds its picture already fitted.
     fn request_resize(&mut self) {
         let Some(window) = &self.window else {
             return;
@@ -535,19 +678,26 @@ impl App {
         let (_, (width, height)) = self.picture_area();
         let scale = window.scale_factor();
         let key = (width, height, (scale * 1000.0) as u32);
-        if width < 64 || height < 64 || self.last_resize == Some(key) {
+        if width < 64 || height < 64 {
             return;
         }
-        self.last_resize = Some(key);
-        self.send(ClientMsg::Resize {
-            width,
-            height,
-            scale: scale as f32,
-        });
+        for s in &mut self.sessions {
+            if s.last_resize == Some(key) {
+                continue;
+            }
+            s.last_resize = Some(key);
+            if let Some(tx) = &s.input {
+                let _ = tx.send(ClientMsg::Resize {
+                    width,
+                    height,
+                    scale: scale as f32,
+                });
+            }
+        }
     }
 }
 
-impl ApplicationHandler<UiEvent> for App {
+impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -574,70 +724,10 @@ impl ApplicationHandler<UiEvent> for App {
         self.window = Some(window);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UiEvent) {
-        match event {
-            UiEvent::Frame => {
-                let Some(session) = &self.session else {
-                    return;
-                };
-                session.notified.store(false, Ordering::Release);
-                let next = session
-                    .slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                if let Some(p) = next {
-                    if let Some(gui) = &mut self.gui {
-                        gui.set_picture(&p.bgra);
-                    }
-                    // The first picture puts the remote's cursor over it.
-                    if self.geometry.replace(p.geometry).is_none() {
-                        self.show_cursor_at(self.cursor);
-                    }
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
-                }
-            }
-            UiEvent::Cursor => {
-                let shape = self.session.as_ref().and_then(|s| {
-                    s.cursor_slot
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                });
-                if let Some(shape) = shape {
-                    self.take_cursor(event_loop, &shape);
-                }
-            }
-            UiEvent::Connected { headless } => {
-                let Some(session) = &self.session else {
-                    return;
-                };
-                self.machines
-                    .set_status(&session.machine.clone(), Status::Connected);
-                self.headless = headless;
-                tracing::info!(headless, "session up");
-                // Tell the server the window's size, as the GTK viewer does.
-                self.last_resize = None;
-                self.request_resize();
-                // Not before now: while ssh may still ask for a password the
-                // user needs Alt+Tab to reach it, and a key sent before the
-                // session is up goes nowhere.
-                self.connected = true;
-                self.grab_if_ready();
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
-            }
-            UiEvent::Notice(notice) => {
-                if let Some(line) = &notice {
-                    tracing::warn!("{line}");
-                }
-                self.notice = notice;
-                self.update_title();
-            }
-            UiEvent::GrabReleased => {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        let (id, event) = match event {
+            AppEvent::Session(id, event) => (id, event),
+            AppEvent::GrabReleased => {
                 self.released = true;
                 self.update_title();
                 // A focus event queued before this may have turned the hook
@@ -646,8 +736,55 @@ impl ApplicationHandler<UiEvent> for App {
                 // Keys now reach this window as ordinary input; they stay
                 // local, and the ones already sent are let go.
                 self.release_keys();
+                return;
             }
-            UiEvent::Closed(reason) => self.ended(reason),
+        };
+        match event {
+            // A background tab's picture waits in its slot until shown.
+            UiEvent::Frame => {
+                if self.shown_session().is_some_and(|s| s.id == id) {
+                    self.take_frame(id);
+                }
+            }
+            UiEvent::Cursor => {
+                let shape = self.session_mut(id).and_then(|s| {
+                    s.cursor_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                });
+                if let Some(shape) = shape {
+                    self.take_cursor(event_loop, id, &shape);
+                }
+            }
+            UiEvent::Connected { headless } => {
+                let Some(session) = self.session_mut(id) else {
+                    return;
+                };
+                session.headless = headless;
+                // Tell the server the window's size, as the GTK viewer does.
+                session.last_resize = None;
+                // Not before now: while ssh may still ask for a password the
+                // user needs Alt+Tab to reach it, and a key sent before the
+                // session is up goes nowhere.
+                session.connected = true;
+                let machine = session.machine.clone();
+                self.machines.set_status(&machine, Status::Connected);
+                tracing::info!(headless, machine, "session up");
+                self.request_resize();
+                self.grab_if_ready();
+                self.redraw_soon();
+            }
+            UiEvent::Notice(notice) => {
+                if let Some(line) = &notice {
+                    tracing::warn!("{line}");
+                }
+                if let Some(session) = self.session_mut(id) {
+                    session.notice = notice;
+                }
+                self.update_title();
+            }
+            UiEvent::Closed(reason) => self.ended(id, reason),
         }
     }
 
@@ -662,19 +799,20 @@ impl ApplicationHandler<UiEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.send(ClientMsg::Bye);
+                for s in &self.sessions {
+                    if let Some(tx) = &s.input {
+                        let _ = tx.send(ClientMsg::Bye);
+                    }
+                }
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.resize_due = Some(Instant::now() + RESIZE_SETTLE);
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
+                self.redraw_soon();
             }
             WindowEvent::Focused(true) => {
                 tracing::debug!(
-                    connected = self.connected,
                     released = self.released,
                     has_focus = self.window.as_ref().is_some_and(|w| w.has_focus()),
                     "window focused"
