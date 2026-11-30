@@ -17,7 +17,7 @@ use gliff_proto::{
 };
 use gliff_sw::{BgraFrame, Decoder};
 use gliff_transport::clipboard::{outbound_channel, Side, Transfers};
-use gliff_transport::{spawn_ssh, Framed, SshTarget};
+use gliff_transport::{Framed, SshTarget};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
@@ -26,6 +26,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::clip::{Bridge, FromWin, WinTx};
 use crate::cursor::{payload_fits, CursorShape};
 use crate::layout;
+use crate::ssh;
 
 #[cfg(test)]
 mod fake;
@@ -194,11 +195,16 @@ pub fn spawn(
             // The clipboard engine runs its tasks on this thread.
             let local = tokio::task::LocalSet::new();
             let result = rt.block_on(local.run_until(async {
-                let ssh = spawn_ssh(&target).context("cannot run ssh")?;
+                let ssh = ssh::spawn(&target).context("cannot run ssh")?;
                 // `ssh.child` stays alive until the session ends; dropping it
                 // kills ssh.
                 let _child = ssh.child;
-                session(ssh.stdout, ssh.stdin, &ui, input, clip, layout).await
+                match session(ssh.stdout, ssh.stdin, &ui, input, clip, layout).await {
+                    Ok(()) => Ok(()),
+                    // ssh's own words say why, when the connection is all
+                    // the session saw end.
+                    Err(e) => Err(anyhow::anyhow!(ssh.stderr.explain(format!("{e:#}")).await)),
+                }
             }));
             ui.send(UiEvent::Closed(result.err().map(|e| format!("{e:#}"))));
         })

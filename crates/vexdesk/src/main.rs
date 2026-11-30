@@ -1,19 +1,27 @@
 //! gliff for Windows: a window that shows a remote desktop served by
 //! `gliff-server` over ssh, and sends the mouse and keyboard back.
 //!
-//! Run it from a terminal: ssh asks for a password there. Video is one
-//! 4:2:0 H.264 stream decoded on the CPU.
+//! The app has no console: logs go to a file (see `log.rs`) and errors show
+//! in the window. ssh runs with no console either, so until the password
+//! prompt moves into the app it logs in with a key or an agent only (see
+//! `ssh.rs`). Video is H.264 decoded on the CPU.
+
+// No console window. Tests keep theirs, for their output.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod clip;
 mod cursor;
 mod grab;
+mod gui;
 mod keys;
 mod layout;
+mod log;
 mod net;
+mod ssh;
 mod view;
 
 use std::collections::HashSet;
-use std::num::NonZeroU32;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +30,7 @@ use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
 use gliff_transport::SshTarget;
 use grab::Grab;
+use gui::{Gui, Scene};
 use net::{CursorSlot, Geometry, Slot, Ui, UiEvent};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -59,19 +68,43 @@ struct Cli {
     ssh_args: Vec<String>,
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "vexdesk=info".into()),
-        )
-        .init();
-    let cli = Cli::parse();
-    let mut target = SshTarget::new(cli.host.clone());
-    target.server_bin = cli.server_bin;
-    target.server_args = cli.server_args;
-    target.ssh_args = cli.ssh_args;
+fn main() -> ExitCode {
+    log::init();
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            let reason = format!("{e:#}");
+            tracing::error!("{reason}");
+            fatal(&reason);
+            ExitCode::FAILURE
+        }
+    }
+}
 
+/// Tell the user why the app could not start, when there is no window to
+/// say it in.
+fn fatal(reason: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, caption) = (wide(reason), wide("VexDesk"));
+        // SAFETY: both strings are NUL-terminated UTF-16 that outlive the
+        // call, and a null owner window is allowed.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    eprintln!("vexdesk: {reason}");
+}
+
+fn run() -> anyhow::Result<ExitCode> {
     let event_loop = EventLoop::<UiEvent>::with_user_event().build()?;
     // winit's raw keyboard registration makes Windows skip the shortcut hook
     // while the window has focus, and the viewer has no use for device events.
@@ -84,58 +117,84 @@ fn main() -> anyhow::Result<()> {
             let _ = proxy.send_event(UiEvent::GrabReleased);
         })
     };
-    let (clip_events_tx, clip_events_rx) = tokio::sync::mpsc::unbounded_channel();
-    let clip = clip::start(clip_events_tx);
     let (layout_tx, layout_rx) = tokio::sync::watch::channel(layout::current());
-    let worker = net::spawn(
-        target,
-        ui,
-        input_rx,
-        net::ClipLink {
-            events: clip_events_rx,
-            win: clip.win.clone(),
-        },
-        layout_rx,
-    )?;
 
     let mut app = App {
-        host: cli.host,
+        host: None,
         slot,
         notified,
         cursor_slot,
         headless: false,
-        input: Some(input_tx),
+        input: None,
         window: None,
-        surface: None,
-        picture: None,
+        gui: None,
+        geometry: None,
         cursor: None,
         pressed: HashSet::new(),
         resize_due: None,
         last_resize: None,
-        failure: None,
+        message: None,
+        failed: false,
+        fatal: None,
         grab,
         released: false,
         connected: false,
         notice: None,
         layout: layout_tx,
     };
+    let session = match Cli::try_parse() {
+        Ok(cli) => {
+            let mut target = SshTarget::new(cli.host.clone());
+            target.server_bin = cli.server_bin;
+            target.server_args = cli.server_args;
+            target.ssh_args = cli.ssh_args;
+            let (clip_events_tx, clip_events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let clip = clip::start(clip_events_tx);
+            let worker = net::spawn(
+                target,
+                ui,
+                input_rx,
+                net::ClipLink {
+                    events: clip_events_rx,
+                    win: clip.win.clone(),
+                },
+                layout_rx,
+            )?;
+            app.host = Some(cli.host);
+            app.input = Some(input_tx);
+            Some((worker, clip))
+        }
+        // No console to print to: the window shows what clap would have,
+        // help and version included.
+        Err(e) => {
+            app.failed = e.use_stderr();
+            app.message = Some(e.render().to_string());
+            None
+        }
+    };
+
     event_loop.run_app(&mut app)?;
     // The window is gone: the worker sees its input close, says Bye and ends.
     drop(app.input.take());
     // The hook holds a sender of its own, which would keep the session open.
     app.grab.close();
-    let _ = worker.join();
-    clip.shutdown();
-    match app.failure {
-        Some(reason) => anyhow::bail!(reason),
-        None => Ok(()),
+    if let Some((worker, clip)) = session {
+        let _ = worker.join();
+        clip.shutdown();
     }
+    if let Some(reason) = app.fatal {
+        anyhow::bail!(reason);
+    }
+    Ok(if app.failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
-type Surface = softbuffer::Surface<Arc<Window>, Arc<Window>>;
-
 struct App {
-    host: String,
+    /// The Machine named on the command line, if it parsed.
+    host: Option<String>,
     slot: Slot,
     notified: Arc<AtomicBool>,
     /// The remote's newest cursor shape the window has not taken yet.
@@ -146,16 +205,22 @@ struct App {
     /// Closed (taken) when the window goes, which ends the session.
     input: Option<UnboundedSender<ClientMsg>>,
     window: Option<Arc<Window>>,
-    surface: Option<Surface>,
-    /// The picture on screen, with the geometry it was encoded under.
-    picture: Option<net::Picture>,
+    gui: Option<Gui>,
+    /// The geometry the picture on screen was encoded under.
+    geometry: Option<Geometry>,
     /// The pointer in window pixels, for the mapping to the remote.
     cursor: Option<PhysicalPosition<f64>>,
     /// Keys the remote believes are down, released when focus is lost.
     pressed: HashSet<u32>,
     resize_due: Option<Instant>,
     last_resize: Option<(u32, u32, u32)>,
-    failure: Option<String>,
+    /// Shown instead of the picture: why the session failed, or what the
+    /// command line was missing.
+    message: Option<String>,
+    /// The app ends with a failure status.
+    failed: bool,
+    /// The window could not be opened or drawn into.
+    fatal: Option<String>,
     grab: Grab,
     /// The user gave the keyboard back with the release hotkey; a click in
     /// the window takes it again.
@@ -175,10 +240,6 @@ impl App {
         }
     }
 
-    fn geometry(&self) -> Option<Geometry> {
-        self.picture.as_ref().map(|p| p.geometry)
-    }
-
     fn area(&self) -> (u32, u32) {
         self.window.as_ref().map_or((0, 0), |w| {
             let s = w.inner_size();
@@ -189,36 +250,27 @@ impl App {
     /// The window point as a remote pointer position, once a picture says
     /// how the stream is laid out.
     fn to_remote(&self, p: PhysicalPosition<f64>) -> Option<(f64, f64)> {
-        let g = self.geometry()?;
+        let g = self.geometry?;
         let fit = view::fit(g.view, self.area())?;
         Some(view::to_remote(&fit, g.stream, g.scale_milli, p.x, p.y))
     }
 
     fn redraw(&mut self) {
-        let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
+        let area = self.area();
+        let (Some(window), Some(gui)) = (&self.window, &mut self.gui) else {
             return;
         };
-        let size = window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
-            return;
+        let connecting;
+        let fit = self.geometry.and_then(|g| view::fit(g.view, area));
+        let scene = match (&self.message, fit) {
+            (Some(message), _) => Scene::Message(message),
+            (None, Some(fit)) => Scene::Picture(fit),
+            (None, None) => {
+                connecting = format!("Connecting to {}…", self.host.as_deref().unwrap_or(""));
+                Scene::Message(&connecting)
+            }
         };
-        if surface.resize(w, h).is_err() {
-            return;
-        }
-        let Ok(mut buf) = surface.buffer_mut() else {
-            return;
-        };
-        let (bw, bh) = (size.width as usize, size.height as usize);
-        let fit = self
-            .picture
-            .as_ref()
-            .and_then(|p| view::fit(p.geometry.view, (size.width, size.height)));
-        match (&self.picture, fit) {
-            (Some(p), Some(fit)) => view::draw(&mut buf, bw, bh, Some(&p.bgra), &fit),
-            _ => buf.fill(0),
-        }
-        window.pre_present_notify();
-        let _ = buf.present();
+        gui.paint(window, scene);
     }
 
     /// Show the remote's cursor over the window. A shape that cannot be shown
@@ -252,7 +304,10 @@ impl App {
     }
 
     fn title(&self) -> String {
-        let mut title = format!("VexDesk - {}", self.host);
+        let mut title = match &self.host {
+            Some(host) => format!("VexDesk - {host}"),
+            None => "VexDesk".to_owned(),
+        };
         if self.released {
             title.push_str(" (keys released, click to capture)");
         }
@@ -321,17 +376,15 @@ impl ApplicationHandler<UiEvent> for App {
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                self.failure = Some(format!("cannot open a window: {e}"));
+                self.fatal = Some(format!("cannot open a window: {e}"));
                 event_loop.exit();
                 return;
             }
         };
-        let surface = softbuffer::Context::new(window.clone())
-            .and_then(|context| softbuffer::Surface::new(&context, window.clone()));
-        match surface {
-            Ok(s) => self.surface = Some(s),
+        match Gui::new(&window) {
+            Ok(gui) => self.gui = Some(gui),
             Err(e) => {
-                self.failure = Some(format!("cannot draw into the window: {e}"));
+                self.fatal = Some(format!("cannot draw into the window: {e:#}"));
                 event_loop.exit();
                 return;
             }
@@ -345,7 +398,10 @@ impl ApplicationHandler<UiEvent> for App {
                 self.notified.store(false, Ordering::Release);
                 let next = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(p) = next {
-                    self.picture = Some(p);
+                    if let Some(gui) = &mut self.gui {
+                        gui.set_picture(&p.bgra);
+                    }
+                    self.geometry = Some(p.geometry);
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
@@ -390,17 +446,40 @@ impl ApplicationHandler<UiEvent> for App {
                 // local, and the ones already sent are let go.
                 self.release_keys();
             }
-            UiEvent::Closed(reason) => {
-                if let Some(reason) = &reason {
-                    tracing::error!("{reason}");
+            UiEvent::Closed(None) => event_loop.exit(),
+            // The window stays open with the reason in it.
+            UiEvent::Closed(Some(reason)) => {
+                tracing::error!("{reason}");
+                let host = self.host.as_deref().unwrap_or_default();
+                self.message = Some(if self.connected {
+                    format!("The session with {host} ended:\n{reason}")
+                } else {
+                    format!("Cannot connect to {host}:\n{reason}")
+                });
+                self.failed = true;
+                self.connected = false;
+                self.grab.set_active(false);
+                self.pressed.clear();
+                self.input = None;
+                self.geometry = None;
+                if let Some(gui) = &mut self.gui {
+                    gui.clear_picture();
                 }
-                self.failure = reason;
-                event_loop.exit();
+                if let Some(w) = &self.window {
+                    w.set_cursor(CursorIcon::Default);
+                    w.set_cursor_visible(true);
+                    w.request_redraw();
+                }
             }
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let (Some(window), Some(gui)) = (&self.window, &mut self.gui) {
+            if gui.on_window_event(window, &event) {
+                window.request_redraw();
+            }
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.send(ClientMsg::Bye);
@@ -496,9 +575,22 @@ impl ApplicationHandler<UiEvent> for App {
             self.resize_due = None;
             self.request_resize();
         }
+        let repaint_at = self.gui.as_ref().and_then(|g| g.repaint_at);
+        if repaint_at.is_some_and(|at| Instant::now() >= at) {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+        let repaint_at = repaint_at.filter(|&at| at > Instant::now());
         let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
         let poll = focused.then(|| Instant::now() + LAYOUT_POLL);
-        match self.resize_due.into_iter().chain(poll).min() {
+        match self
+            .resize_due
+            .into_iter()
+            .chain(poll)
+            .chain(repaint_at)
+            .min()
+        {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

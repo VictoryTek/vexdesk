@@ -1,0 +1,214 @@
+//! The window's drawing: egui on wgpu, inside the app's own winit loop (ADR
+//! 0001), with the remote picture as a wgpu texture.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use egui::{Color32, Pos2, Rect, ViewportId};
+use egui_wgpu::winit::Painter;
+use egui_wgpu::{RendererOptions, SurfaceConfig, WgpuConfiguration, WgpuSetup};
+use gliff_sw::BgraFrame;
+use winit::event::WindowEvent;
+use winit::window::Window;
+
+use crate::view::{self, Fit};
+
+/// What the window shows.
+pub enum Scene<'a> {
+    /// The remote picture, filling this part of the window (window pixels).
+    Picture(Fit),
+    /// A line for the user: connecting, or why the connection failed.
+    Message(&'a str),
+}
+
+/// egui's context, its winit input state and its wgpu painter, for the one
+/// window.
+pub struct Gui {
+    ctx: egui::Context,
+    state: egui_winit::State,
+    painter: Painter,
+    video: Option<Video>,
+    /// When egui asked to be drawn again, if it did.
+    pub repaint_at: Option<Instant>,
+}
+
+/// The texture the remote picture is uploaded into.
+struct Video {
+    texture: wgpu::Texture,
+    id: egui::TextureId,
+}
+
+impl Gui {
+    /// Pick a graphics adapter for `window` and set egui up on it.
+    pub fn new(window: &Arc<Window>) -> Result<Self> {
+        let ctx = egui::Context::default();
+        // Ctrl+plus and Ctrl+minus belong to the remote.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut config = WgpuConfiguration {
+            // Each remote frame on screen as soon as it can be, not queued.
+            surface: SurfaceConfig::LOW_LATENCY,
+            ..WgpuConfiguration::default()
+        };
+        if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+            // Showing a picture needs no discrete GPU woken up.
+            setup.power_preference =
+                wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        }
+        // wgpu's setup is async; a bare runtime runs it to the end here.
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let transparent = false;
+        let mut painter = rt.block_on(Painter::new(
+            ctx.clone(),
+            config,
+            transparent,
+            RendererOptions::default(),
+        ));
+        rt.block_on(painter.set_window(ViewportId::ROOT, Some(window.clone())))
+            .context("no graphics adapter can draw into the window")?;
+        let state = egui_winit::State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            painter.max_texture_side(),
+        );
+        Ok(Self {
+            ctx,
+            state,
+            painter,
+            video: None,
+            repaint_at: None,
+        })
+    }
+
+    /// Let egui see a window event (size, scale, theme, focus, pointer).
+    /// True when the window should be drawn again.
+    pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if let WindowEvent::Resized(size) = event {
+            if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+            {
+                self.painter.on_window_resized(ViewportId::ROOT, w, h);
+            }
+        }
+        self.state.on_window_event(window, event).repaint
+    }
+
+    /// Upload a decoded picture for the next draw.
+    pub fn set_picture(&mut self, frame: &BgraFrame) {
+        let Some(rs) = self.painter.render_state() else {
+            return;
+        };
+        let (w, h) = (frame.width, frame.height);
+        let len = w as usize * h as usize * 4;
+        if w == 0 || h == 0 || frame.pixels.len() < len {
+            return;
+        }
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        if self.video.as_ref().is_none_or(|v| v.texture.size() != size) {
+            // BGRA in gamma space, as egui expects of a native texture.
+            let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("vexdesk picture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut renderer = rs.renderer.write();
+            let filter = wgpu::FilterMode::Linear;
+            let id = match self.video.take() {
+                Some(old) => {
+                    renderer
+                        .update_egui_texture_from_wgpu_texture(&rs.device, &view, filter, old.id);
+                    old.id
+                }
+                None => renderer.register_native_texture(&rs.device, &view, filter),
+            };
+            self.video = Some(Video { texture, id });
+        }
+        let Some(video) = &self.video else {
+            return;
+        };
+        rs.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &video.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &frame.pixels[..len],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+    }
+
+    /// Drop the picture, when the session that sent it is over.
+    pub fn clear_picture(&mut self) {
+        if let (Some(video), Some(rs)) = (self.video.take(), self.painter.render_state()) {
+            rs.renderer.write().free_texture(&video.id);
+        }
+    }
+
+    /// Draw `scene`. egui's platform output (cursor, clipboard, IME) is not
+    /// applied: the cursor is the remote's and the clipboard is `clip.rs`'s.
+    pub fn paint(&mut self, window: &Arc<Window>, scene: Scene) {
+        let input = self.state.take_egui_input(window);
+        let video = self.video.as_ref().map(|v| v.id);
+        let mut out = self.ctx.run_ui(input, |ui| match scene {
+            Scene::Picture(fit) => {
+                let frame = egui::Frame::NONE.fill(Color32::BLACK);
+                egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    if let Some(id) = video {
+                        let fit = view::snap(&fit);
+                        let ppp = f64::from(ui.ctx().pixels_per_point());
+                        let rect = Rect::from_min_size(
+                            Pos2::new((fit.x / ppp) as f32, (fit.y / ppp) as f32),
+                            egui::vec2((fit.w / ppp) as f32, (fit.h / ppp) as f32),
+                        );
+                        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                        ui.painter().image(id, rect, uv, Color32::WHITE);
+                    }
+                });
+            }
+            Scene::Message(text) => {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.centered_and_justified(|ui| ui.label(text));
+                });
+            }
+        });
+        let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
+        self.painter.paint_and_update_textures(
+            ViewportId::ROOT,
+            out.pixels_per_point,
+            [0.0, 0.0, 0.0, 1.0],
+            &primitives,
+            &mut out.textures_delta,
+            Vec::new(), // no screenshots
+            window,
+        );
+        let delay = out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        self.repaint_at = None;
+        if delay.is_zero() {
+            window.request_redraw();
+        } else {
+            self.repaint_at = Instant::now().checked_add(delay);
+        }
+    }
+}
