@@ -224,6 +224,7 @@ impl Machines {
             return false;
         }
         self.tabs.remove(at);
+        self.passwords.remove(machine);
         self.config.machines.retain(|m| m != machine);
         self.config.open.retain(|m| m != machine);
         if self.config.shown.as_deref() == Some(machine) {
