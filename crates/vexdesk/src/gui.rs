@@ -1,6 +1,7 @@
 //! The window's drawing: egui on wgpu, inside the app's own winit loop (ADR
 //! 0001), with the remote picture as a wgpu texture.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,15 +25,14 @@ pub struct Scene<'a> {
     pub tabs: Vec<(&'a str, &'a Status)>,
     /// The tab on screen, or `None` for the start screen.
     pub shown: Option<&'a str>,
-    /// Offer the + that goes back to the start screen.
-    pub add: bool,
     pub body: Body<'a>,
 }
 
 pub enum Body<'a> {
     /// The address bar.
     Start,
-    /// The remote picture, filling this part of the window (window pixels).
+    /// The shown Machine's picture, filling this part of the window (window
+    /// pixels).
     Picture(Fit),
     /// A line for the user: connecting, or why the connection failed.
     Message(&'a str),
@@ -43,6 +43,10 @@ pub enum Action {
     /// Connect to this address, or show (and retry) its tab.
     Connect(String),
     StartScreen,
+    /// End this Machine's Session, keeping its tab.
+    Stop(String),
+    /// Remove this Machine's tab, which is not running.
+    Forget(String),
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -51,9 +55,13 @@ pub struct Gui {
     ctx: egui::Context,
     state: egui_winit::State,
     painter: Painter,
-    video: Option<Video>,
+    /// Each Machine's latest picture, so a tab switch shows it at once.
+    video: HashMap<String, Video>,
     /// What is typed in the address bar.
     address: String,
+    /// The tab under the pointer in the last frame, which shows its Stop or
+    /// Forget.
+    hovered: Option<String>,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -103,8 +111,9 @@ impl Gui {
             ctx,
             state,
             painter,
-            video: None,
+            video: HashMap::new(),
             address: String::new(),
+            hovered: None,
             repaint_at: None,
         })
     }
@@ -121,8 +130,8 @@ impl Gui {
         self.state.on_window_event(window, event).repaint
     }
 
-    /// Upload a decoded picture for the next draw.
-    pub fn set_picture(&mut self, frame: &BgraFrame) {
+    /// Upload `machine`'s decoded picture for the next draw.
+    pub fn set_picture(&mut self, machine: &str, frame: &BgraFrame) {
         let Some(rs) = self.painter.render_state() else {
             return;
         };
@@ -136,7 +145,8 @@ impl Gui {
             height: h,
             depth_or_array_layers: 1,
         };
-        if self.video.as_ref().is_none_or(|v| v.texture.size() != size) {
+        let old = self.video.get(machine);
+        if old.is_none_or(|v| v.texture.size() != size) {
             // BGRA in gamma space, as egui expects of a native texture.
             let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("vexdesk picture"),
@@ -151,7 +161,7 @@ impl Gui {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut renderer = rs.renderer.write();
             let filter = wgpu::FilterMode::Linear;
-            let id = match self.video.take() {
+            let id = match self.video.remove(machine) {
                 Some(old) => {
                     renderer
                         .update_egui_texture_from_wgpu_texture(&rs.device, &view, filter, old.id);
@@ -159,9 +169,9 @@ impl Gui {
                 }
                 None => renderer.register_native_texture(&rs.device, &view, filter),
             };
-            self.video = Some(Video { texture, id });
+            self.video.insert(machine.to_owned(), Video { texture, id });
         }
-        let Some(video) = &self.video else {
+        let Some(video) = self.video.get(machine) else {
             return;
         };
         rs.queue.write_texture(
@@ -181,9 +191,9 @@ impl Gui {
         );
     }
 
-    /// Drop the picture, when the session that sent it is over.
-    pub fn clear_picture(&mut self) {
-        if let (Some(video), Some(rs)) = (self.video.take(), self.painter.render_state()) {
+    /// Drop `machine`'s picture, when the session that sent it is over.
+    pub fn clear_picture(&mut self, machine: &str) {
+        if let (Some(video), Some(rs)) = (self.video.remove(machine), self.painter.render_state()) {
             rs.renderer.write().free_texture(&video.id);
         }
     }
@@ -193,14 +203,15 @@ impl Gui {
     /// the remote's and the clipboard is `clip.rs`'s.
     pub fn paint(&mut self, window: &Arc<Window>, scene: Scene) -> Option<Action> {
         let input = self.state.take_egui_input(window);
-        let video = self.video.as_ref().map(|v| v.id);
+        let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
+        let hovered = &mut self.hovered;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             if !scene.tabs.is_empty() {
                 egui::Panel::top("tabs")
                     .exact_size(TAB_BAR)
-                    .show(ui, |ui| tab_bar(ui, &scene, &mut action));
+                    .show(ui, |ui| tab_bar(ui, &scene, hovered, &mut action));
             }
             match &scene.body {
                 Body::Picture(fit) => {
@@ -254,31 +265,63 @@ impl Gui {
     }
 }
 
-/// A tab per Machine, then the + while it is offered.
-fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
-    ui.horizontal_centered(|ui| {
-        for &(machine, status) in &scene.tabs {
-            // Words, not symbols: egui's built-in fonts lack most of them.
-            let (label, hint) = match status {
-                Status::Connecting => (format!("{machine} …"), "Connecting"),
-                Status::Connected => (machine.to_owned(), "Connected"),
-                Status::Failed(_) => (format!("{machine} (not connected)"), "Click to try again"),
-            };
-            let selected = scene.shown == Some(machine);
-            let tab = ui.selectable_label(selected, label).on_hover_text(hint);
-            if tab.clicked() {
-                *action = Some(Action::Connect(machine.to_owned()));
+/// A tab per Machine, then the + for the start screen. A hovered tab shows
+/// Stop on a running Session, Forget on one that is not.
+fn tab_bar(
+    ui: &mut egui::Ui,
+    scene: &Scene,
+    hovered: &mut Option<String>,
+    action: &mut Option<Action>,
+) {
+    let mut now_hovered = None;
+    // More tabs than fit scroll sideways, with the wheel or by dragging.
+    egui::ScrollArea::horizontal().show(ui, |ui| {
+        ui.horizontal_centered(|ui| {
+            for &(machine, status) in &scene.tabs {
+                // Words, not symbols: egui's built-in fonts lack most of them.
+                let (label, hint) = match status {
+                    Status::Connecting => (format!("{machine} …"), "Connecting"),
+                    Status::Connected => (machine.to_owned(), "Connected"),
+                    Status::Failed(_) => {
+                        (format!("{machine} (not connected)"), "Click to try again")
+                    }
+                    Status::Stopped => (format!("{machine} (not connected)"), "Click to connect"),
+                };
+                let selected = scene.shown == Some(machine);
+                let group = ui.horizontal(|ui| {
+                    let tab = ui.selectable_label(selected, label).on_hover_text(hint);
+                    if tab.clicked() {
+                        *action = Some(Action::Connect(machine.to_owned()));
+                    }
+                    if hovered.as_deref() == Some(machine) {
+                        let running = matches!(status, Status::Connecting | Status::Connected);
+                        let (word, hint, act): (_, _, fn(String) -> Action) = if running {
+                            ("Stop", "End the session, keep the tab", Action::Stop)
+                        } else {
+                            ("Forget", "Remove the tab", Action::Forget)
+                        };
+                        if ui.small_button(word).on_hover_text(hint).clicked() {
+                            *action = Some(act(machine.to_owned()));
+                        }
+                    }
+                });
+                if ui.rect_contains_pointer(group.response.rect) {
+                    now_hovered = Some(machine.to_owned());
+                }
             }
-        }
-        if scene.add {
             let add = ui
                 .selectable_label(scene.shown.is_none(), "+")
                 .on_hover_text("Connect to a Machine");
             if add.clicked() {
                 *action = Some(Action::StartScreen);
             }
-        }
+        })
     });
+    // A tab that gains or loses its button is drawn again at once.
+    if *hovered != now_hovered {
+        *hovered = now_hovered;
+        ui.ctx().request_repaint();
+    }
 }
 
 /// The address bar: Enter or Connect connects to what was typed.

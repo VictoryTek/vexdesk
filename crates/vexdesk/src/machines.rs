@@ -3,8 +3,7 @@
 //! window draws it and the workers report to it.
 //!
 //! The config is `%APPDATA%\VexDesk\config.toml`, in the Linux Viewer's
-//! format (`machines`, `open`, `shown`). Until several tabs land, one Session
-//! runs at a time.
+//! format (`machines`, `open`, `shown`).
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -82,11 +81,13 @@ pub enum Status {
     Connected,
     /// The Session ended, with what to tell the user.
     Failed(String),
+    /// No Session: stopped by the user, or not started this run.
+    Stopped,
 }
 
 impl Status {
     fn running(&self) -> bool {
-        !matches!(self, Status::Failed(_))
+        matches!(self, Status::Connecting | Status::Connected)
     }
 }
 
@@ -94,44 +95,62 @@ pub struct Machines {
     /// No file, no saving (a run with no `%APPDATA%`).
     path: Option<PathBuf>,
     config: Config,
-    /// This run's tabs, in the order opened.
+    /// The tabs: the remembered Machines, then this run's new ones.
     tabs: Vec<(String, Status)>,
     /// The tab on screen, or `None` for the start screen.
     shown: Option<String>,
 }
 
 impl Machines {
-    /// Start with the config at `path`, and no tabs: the start screen.
+    /// Start with the config at `path`: a tab per remembered Machine, none
+    /// running, and the start screen shown.
     pub fn load(path: Option<PathBuf>) -> Self {
         let config = path.as_deref().map(Config::load).unwrap_or_default();
+        let tabs = config
+            .machines
+            .iter()
+            .map(|m| (m.clone(), Status::Stopped))
+            .collect();
         Self {
             path,
             config,
-            tabs: Vec::new(),
+            tabs,
             shown: None,
         }
     }
 
+    /// Connect again the Machines open when the app last closed, and show
+    /// the one shown then, or else the first of them. Returns the Machines to
+    /// start a Session for.
+    pub fn restore(&mut self) -> Vec<String> {
+        let open = self.config.open.clone();
+        for (machine, status) in &mut self.tabs {
+            if open.contains(machine) {
+                *status = Status::Connecting;
+            }
+        }
+        let shown = match &self.config.shown {
+            Some(m) if open.contains(m) => Some(m.clone()),
+            _ => open.first().cloned(),
+        };
+        self.shown = shown;
+        open
+    }
+
     /// Open a tab for `address` and show it. Returns the Machine to start a
     /// Session for, or `None` when there is nothing to start: a blank
-    /// address, a tab whose Session is already running (it is shown), or
-    /// another Machine's Session running (one at a time for now). A tab
-    /// whose Session ended tries again; other ended tabs give way.
+    /// address, or a tab whose Session is already running (it is shown). A
+    /// tab whose Session is not running starts one again.
     pub fn connect(&mut self, address: &str) -> Option<String> {
         let machine = address.trim();
         if machine.is_empty() {
             return None;
         }
-        if let Some((_, status)) = self.tabs.iter().find(|(m, _)| m == machine) {
-            if status.running() {
+        match self.tabs.iter_mut().find(|(m, _)| m == machine) {
+            Some((_, status)) if status.running() => {
                 self.show(Some(machine));
                 return None;
             }
-        } else if self.tabs.iter().any(|(_, s)| s.running()) {
-            return None;
-        }
-        self.tabs.retain(|(m, _)| m == machine);
-        match self.tabs.first_mut() {
             Some((_, status)) => *status = Status::Connecting,
             None => self.tabs.push((machine.to_owned(), Status::Connecting)),
         }
@@ -169,9 +188,53 @@ impl Machines {
         self.tabs.iter().map(|(m, s)| (m.as_str(), s))
     }
 
-    /// Whether some tab's Session is running, so no other can start.
-    pub fn running(&self) -> bool {
-        self.tabs.iter().any(|(_, s)| s.running())
+    /// End `machine`'s Session by the user's hand. Its tab stays, and it is
+    /// no longer open, so the next launch leaves it stopped. False when no
+    /// Session of it runs.
+    pub fn stop(&mut self, machine: &str) -> bool {
+        let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
+            return false;
+        };
+        if !status.running() {
+            return false;
+        }
+        *status = Status::Stopped;
+        if self.config.open.iter().any(|m| m == machine) {
+            self.config.open.retain(|m| m != machine);
+            self.save();
+        }
+        true
+    }
+
+    /// Remove `machine`'s tab and drop it from the remembered Machines. A
+    /// running Session is stopped first, so it is not forgotten: false. When
+    /// the tab was shown, the one to its right takes its place, else the one
+    /// to its left, else the start screen.
+    pub fn forget(&mut self, machine: &str) -> bool {
+        let Some(at) = self.tabs.iter().position(|(m, _)| m == machine) else {
+            return false;
+        };
+        if self.tabs[at].1.running() {
+            return false;
+        }
+        self.tabs.remove(at);
+        self.config.machines.retain(|m| m != machine);
+        self.config.open.retain(|m| m != machine);
+        if self.config.shown.as_deref() == Some(machine) {
+            self.config.shown = None;
+        }
+        if self.shown.as_deref() == Some(machine) {
+            self.shown = None;
+            let next = self
+                .tabs
+                .get(at)
+                .or(at.checked_sub(1).and_then(|i| self.tabs.get(i)));
+            if let Some((next, _)) = next {
+                self.show(Some(&next.clone()));
+            }
+        }
+        self.save();
+        true
     }
 
     /// A worker's news about `machine`'s Session. A connected Machine is
@@ -306,12 +369,10 @@ mod tests {
     fn status_follows_the_session() {
         let mut m = Machines::load(None);
         m.connect("ana@box");
-        assert!(m.running());
         m.set_status("ana@box", Status::Connected);
         assert_eq!(m.status("ana@box"), Some(&Status::Connected));
         m.set_status("ana@box", Status::Failed("refused".into()));
         assert_eq!(m.status("ana@box"), Some(&Status::Failed("refused".into())));
-        assert!(!m.running());
         m.set_status("nobody@nowhere", Status::Connected);
         assert_eq!(m.status("nobody@nowhere"), None);
     }
@@ -328,16 +389,135 @@ mod tests {
     }
 
     #[test]
-    fn one_session_runs_at_a_time() {
+    fn several_sessions_run_at_once() {
         let mut m = Machines::load(None);
         m.connect("ana@box");
-        assert_eq!(m.connect("bo@box"), None);
-        assert_eq!(tabs(&m).len(), 1);
-        assert_eq!(m.shown(), Some("ana@box"));
-        // Once it ends, its tab gives way to the next Machine.
-        m.set_status("ana@box", Status::Failed("refused".into()));
         assert_eq!(m.connect("bo@box"), Some("bo@box".to_owned()));
-        assert_eq!(tabs(&m), vec![("bo@box".to_owned(), Status::Connecting)]);
+        assert_eq!(
+            tabs(&m),
+            vec![
+                ("ana@box".to_owned(), Status::Connecting),
+                ("bo@box".to_owned(), Status::Connecting)
+            ]
+        );
+        assert_eq!(m.shown(), Some("bo@box"));
+        // Clicking the other tab switches to it and starts nothing.
+        assert_eq!(m.connect("ana@box"), None);
+        assert_eq!(m.shown(), Some("ana@box"));
+    }
+
+    #[test]
+    fn stop_ends_a_session_and_keeps_its_tab() {
+        let file = TempConfig::new("stop");
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        m.set_status("ana@box", Status::Connected);
+        assert!(m.stop("ana@box"));
+        assert_eq!(tabs(&m), vec![("ana@box".to_owned(), Status::Stopped)]);
+        assert_eq!(m.shown(), Some("ana@box"));
+        // A Machine stopped by hand stays stopped at the next launch.
+        assert_eq!(
+            file.text(),
+            "machines = [\"ana@box\"]\nopen = []\nshown = \"ana@box\"\n"
+        );
+        // Nothing to stop: a stopped tab, or no tab at all.
+        assert!(!m.stop("ana@box"));
+        assert!(!m.stop("nobody@nowhere"));
+        // Its tab starts it again.
+        assert_eq!(m.connect("ana@box"), Some("ana@box".to_owned()));
+    }
+
+    #[test]
+    fn forget_removes_a_tab_that_is_not_running() {
+        let file = TempConfig::new("forget");
+        let mut m = Machines::load(file.path());
+        for machine in ["a", "b", "c"] {
+            m.connect(machine);
+            m.set_status(machine, Status::Connected);
+        }
+        m.show(Some("b"));
+        assert!(!m.forget("b"), "a running Session is stopped first");
+        m.stop("b");
+        assert!(m.forget("b"));
+        assert_eq!(
+            tabs(&m),
+            vec![
+                ("a".to_owned(), Status::Connected),
+                ("c".to_owned(), Status::Connected)
+            ]
+        );
+        // The tab to its right is shown in its place.
+        assert_eq!(m.shown(), Some("c"));
+        assert_eq!(
+            file.text(),
+            "machines = [\"a\", \"c\"]\nopen = [\"a\", \"c\"]\nshown = \"c\"\n"
+        );
+        assert!(!m.forget("b"));
+        // The last tab gives way to the one on its left, then to the start
+        // screen.
+        m.stop("c");
+        m.forget("c");
+        assert_eq!(m.shown(), Some("a"));
+        m.set_status("a", Status::Failed("gone".into()));
+        m.forget("a");
+        assert_eq!(m.shown(), None);
+        assert!(tabs(&m).is_empty());
+        assert_eq!(file.text(), "machines = []\nopen = []\n");
+    }
+
+    #[test]
+    fn forgetting_a_tab_that_is_not_shown_keeps_the_shown_one() {
+        let mut m = Machines::load(None);
+        m.connect("a");
+        m.set_status("a", Status::Failed("refused".into()));
+        m.connect("b");
+        assert!(m.forget("a"));
+        assert_eq!(m.shown(), Some("b"));
+    }
+
+    fn write_config(file: &TempConfig, text: &str) {
+        std::fs::create_dir_all(file.0.parent().unwrap()).unwrap();
+        std::fs::write(&file.0, text).unwrap();
+    }
+
+    #[test]
+    fn every_remembered_machine_has_a_tab_and_the_open_ones_connect_again() {
+        let file = TempConfig::new("restore");
+        write_config(
+            &file,
+            "machines = [\"a\", \"b\", \"c\"]\nopen = [\"a\", \"c\"]\nshown = \"c\"\n",
+        );
+        let mut m = Machines::load(file.path());
+        assert_eq!(m.shown(), None);
+        assert_eq!(m.restore(), vec!["a".to_owned(), "c".to_owned()]);
+        assert_eq!(
+            tabs(&m),
+            vec![
+                ("a".to_owned(), Status::Connecting),
+                ("b".to_owned(), Status::Stopped),
+                ("c".to_owned(), Status::Connecting)
+            ]
+        );
+        assert_eq!(m.shown(), Some("c"), "the same one is shown");
+    }
+
+    #[test]
+    fn a_restore_shows_an_open_machine_or_the_start_screen() {
+        let file = TempConfig::new("restore-shown");
+        write_config(
+            &file,
+            "machines = [\"a\", \"b\"]\nopen = [\"b\"]\nshown = \"a\"\n",
+        );
+        let mut m = Machines::load(file.path());
+        assert_eq!(m.restore(), vec!["b".to_owned()]);
+        assert_eq!(m.shown(), Some("b"), "a stopped Machine is not shown");
+
+        let file = TempConfig::new("restore-none");
+        write_config(&file, "machines = [\"a\"]\nshown = \"a\"\n");
+        let mut m = Machines::load(file.path());
+        assert!(m.restore().is_empty());
+        assert_eq!(m.shown(), None);
+        assert_eq!(tabs(&m), vec![("a".to_owned(), Status::Stopped)]);
     }
 
     #[test]
@@ -374,7 +554,11 @@ mod tests {
         m.set_status("ana@box", Status::Failed("gone".into()));
         // A later run reads it back, and keeps it when it saves again.
         let mut m = Machines::load(file.path());
-        assert_eq!(m.shown(), None, "no restore yet: the start screen shows");
+        assert_eq!(
+            m.shown(),
+            None,
+            "before the restore, the start screen shows"
+        );
         m.connect("bo@box");
         m.set_status("bo@box", Status::Connected);
         assert_eq!(

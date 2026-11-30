@@ -126,7 +126,9 @@ pub struct FakeWindow {
     /// The window's input; `None` once the window has closed.
     input: Option<UnboundedSender<ClientMsg>>,
     /// The clipboard thread's end, held open as the real thread holds it.
-    _clip_events: UnboundedSender<FromWin>,
+    clip_events: UnboundedSender<FromWin>,
+    /// Whether the session's Machine is the one on screen.
+    shown: watch::Sender<bool>,
     /// What the session asked of the Windows clipboard thread.
     to_win: std::sync::mpsc::Receiver<ToWin>,
     /// The Windows keyboard layout, as the window reads it.
@@ -149,9 +151,18 @@ impl FakeWindow {
     }
 
     /// The next request the session made of the Windows clipboard thread.
-    pub fn clipboard_request(&self) -> ToWin {
-        self.to_win
-            .recv_timeout(WAIT)
+    /// It is waited for without blocking, so the session runs meanwhile.
+    pub async fn clipboard_request(&self) -> ToWin {
+        let poll = async {
+            loop {
+                match self.to_win.try_recv() {
+                    Ok(cmd) => return cmd,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, poll)
+            .await
             .expect("nothing reached the clipboard thread")
     }
 
@@ -162,6 +173,19 @@ impl FakeWindow {
             .expect("the window is closed")
             .send(msg)
             .expect("the session stopped taking input");
+    }
+
+    /// Copy on Windows: text, or something else, as the clipboard thread
+    /// reports it.
+    pub fn copy(&self, text: bool) {
+        self.clip_events
+            .send(FromWin::Local { text })
+            .expect("the session stopped taking clipboard changes");
+    }
+
+    /// Show the session's tab, or another one.
+    pub fn set_shown(&self, shown: bool) {
+        self.shown.send_replace(shown);
     }
 
     /// Switch the Windows keyboard layout (a KLID), as Win+Space does.
@@ -176,7 +200,7 @@ impl FakeWindow {
 }
 
 /// Start a session against a fake server, with the window on the Windows
-/// keyboard layout `klid`. Call it inside a `LocalSet`: the session's
+/// keyboard layout `klid` and the session's tab shown. Call it inside a `LocalSet`: the session's
 /// clipboard engine spawns local tasks.
 pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
     let (client, server) = tokio::io::duplex(PIPE);
@@ -189,9 +213,11 @@ pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
     let (clip_events_tx, clip_events_rx) = unbounded_channel();
     let (win, to_win) = WinTx::detached();
     let (layout, layout_rx) = watch::channel(klid.to_owned());
+    let (shown, shown_rx) = watch::channel(true);
     let clip = ClipLink {
         events: clip_events_rx,
         win,
+        shown: shown_rx,
     };
     let task = tokio::task::spawn_local(async move {
         session(client_rd, client_wr, &ui, input_rx, clip, layout_rx).await
@@ -206,7 +232,8 @@ pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
         slot,
         notified,
         input: Some(input_tx),
-        _clip_events: clip_events_tx,
+        clip_events: clip_events_tx,
+        shown,
         to_win,
         layout,
     };
