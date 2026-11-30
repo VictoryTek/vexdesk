@@ -3,10 +3,11 @@
 //!
 //! It opens on a start screen with an address bar, or on the tab of the
 //! Machine named on the command line, and connects again the Machines open
-//! when it last closed. The Machines model (`machines.rs`) owns the tabs and
-//! the config file; this file runs the window and a worker per running
-//! Session. Background tabs keep streaming; only the shown one gets the
-//! keys, the pointer and the local clipboard.
+//! when it last closed. A launch while the app runs hands its Machine to
+//! the open window and exits (see `instance.rs`). The Machines model
+//! (`machines.rs`) owns the tabs and the config file; this file runs the
+//! window and a worker per running Session. Background tabs keep streaming;
+//! only the shown one gets the keys, the pointer and the local clipboard.
 //!
 //! The app has no console: logs go to a file (see `log.rs`) and errors show
 //! in the tab. ssh runs with no console either, so until the password
@@ -20,6 +21,7 @@ mod clip;
 mod cursor;
 mod grab;
 mod gui;
+mod instance;
 mod keys;
 mod layout;
 mod log;
@@ -79,7 +81,6 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    log::init();
     match run() {
         Ok(code) => code,
         Err(e) => {
@@ -115,6 +116,23 @@ fn fatal(reason: &str) {
 }
 
 fn run() -> anyhow::Result<ExitCode> {
+    let cli = Cli::try_parse();
+    // A launch while the app runs opens its Machine there instead. One that
+    // only needs help or a usage line shows it itself.
+    let listener = match &cli {
+        Ok(cli) => match instance::claim(&instance::app_name(), cli.host.as_deref()) {
+            Ok(instance::Claim::First(listener)) => Ok(Some(listener)),
+            Ok(instance::Claim::Handed) => return Ok(ExitCode::SUCCESS),
+            Err(e) => Err(e),
+        },
+        Err(_) => Ok(None),
+    };
+    // Not before: a launch that hands over would empty the running app's log.
+    log::init();
+    let listener = listener.unwrap_or_else(|e| {
+        tracing::warn!("cannot reach or become the running app: {e}");
+        None
+    });
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     // winit's raw keyboard registration makes Windows skip the shortcut hook
     // while the window has focus, and the viewer has no use for device events.
@@ -125,6 +143,12 @@ fn run() -> anyhow::Result<ExitCode> {
             let _ = proxy.send_event(AppEvent::GrabReleased);
         })
     };
+    if let Some(listener) = listener {
+        let proxy = event_loop.create_proxy();
+        listener.serve(move |address| {
+            let _ = proxy.send_event(AppEvent::Open(address));
+        });
+    }
     let (layout_tx, _) = tokio::sync::watch::channel(layout::current());
 
     let mut app = App {
@@ -148,7 +172,7 @@ fn run() -> anyhow::Result<ExitCode> {
         released: false,
         layout: layout_tx,
     };
-    match Cli::try_parse() {
+    match cli {
         Ok(cli) => {
             app.options = Options {
                 server_bin: cli.server_bin,
@@ -209,6 +233,9 @@ enum AppEvent {
     Session(u64, UiEvent),
     /// The release hotkey was pressed: the keyboard is Windows' again.
     GrabReleased,
+    /// A later launch, with the address it named: show that Machine's tab
+    /// and come to the front.
+    Open(Option<String>),
 }
 
 /// A running Session's handles and what the window knows of it.
@@ -736,6 +763,16 @@ impl ApplicationHandler<AppEvent> for App {
                 // Keys now reach this window as ordinary input; they stay
                 // local, and the ones already sent are let go.
                 self.release_keys();
+                return;
+            }
+            AppEvent::Open(address) => {
+                if let Some(address) = address {
+                    self.connect(&address);
+                }
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
                 return;
             }
         };
