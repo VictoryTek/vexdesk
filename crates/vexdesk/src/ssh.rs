@@ -1,12 +1,11 @@
 //! Start ssh for the session with no console window, and keep its stderr.
 //!
 //! The command is upstream's (`gliff_transport::ssh`, which stays as it is;
-//! ADR 0002) with two changes. ssh starts with `CREATE_NO_WINDOW`, and with
-//! `BatchMode=yes`: ssh still gets a console, just an invisible one, and a
-//! password prompt there would wait forever. So until the prompt moves into
-//! the app (#9, whose `SSH_ASKPASS` helper must drop `BatchMode`) the
-//! session needs a key or an agent, and without one ssh fails at once and
-//! says why.
+//! ADR 0002) with two changes. ssh starts with `CREATE_NO_WINDOW`: it still
+//! gets a console, just an invisible one, so it must never prompt there.
+//! It asks for passwords through `vexdesk` itself instead, as its
+//! `SSH_ASKPASS` helper (`SSH_ASKPASS_REQUIRE=force`; see `askpass.rs`),
+//! which brings the question into the Machine's tab.
 //!
 //! stderr carries ssh's own errors and gliff-server's log. Both go to the log
 //! file, and the last lines explain a failed connection in the window.
@@ -17,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gliff_transport::SshTarget;
+
+use crate::askpass::Askpass;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
@@ -50,9 +51,10 @@ impl Stderr {
     }
 }
 
-/// Spawn ssh with `gliff-server --stdio` on the other end.
-pub fn spawn(target: &SshTarget) -> std::io::Result<Ssh> {
-    let mut cmd = command(target, host_key_checking_is_default(target));
+/// Spawn ssh with `gliff-server --stdio` on the other end, asking for
+/// passwords through `askpass`.
+pub fn spawn(target: &SshTarget, askpass: &Askpass) -> std::io::Result<Ssh> {
+    let mut cmd = command(target, host_key_checking_is_default(target), askpass);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -86,19 +88,16 @@ async fn read(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>) {
     }
 }
 
-/// Upstream's ssh command, plus `BatchMode=yes` after the user's own
-/// options, so an `--ssh-arg=-oBatchMode=no` still wins (ssh keeps the first
-/// value it sees).
-fn command(target: &SshTarget, accept_new_host: bool) -> Command {
+/// Upstream's ssh command, with the app as its password prompt.
+fn command(target: &SshTarget, accept_new_host: bool, askpass: &Askpass) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
         .arg("-o")
         .arg("Compression=no")
         .arg("-o")
         .arg("IPQoS=lowdelay")
-        .args(&target.ssh_args)
-        .arg("-o")
-        .arg("BatchMode=yes");
+        .args(&target.ssh_args);
+    askpass.set_env(cmd.as_std_mut());
     // No one to answer the host-key prompt: trust a host on first connect,
     // as typing "yes" would. A changed key still fails.
     if accept_new_host {
@@ -201,21 +200,38 @@ mod tests {
             .collect()
     }
 
+    fn env(cmd: &Command) -> Vec<(String, String)> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect()
+    }
+
     #[test]
-    fn ssh_never_prompts_but_the_users_options_come_first() {
-        let mut target = SshTarget::new("ana@machine");
-        target.ssh_args = vec!["-oBatchMode=no".into()];
-        let args = args(&command(&target, false));
-        let user = args.iter().position(|a| a == "-oBatchMode=no").unwrap();
-        let batch = args.iter().position(|a| a == "BatchMode=yes").unwrap();
-        assert_eq!(args[batch - 1], "-o");
-        assert!(user < batch);
+    fn ssh_asks_for_passwords_through_the_app() {
+        let target = SshTarget::new("ana@machine");
+        let askpass = Askpass {
+            program: "C:/vexdesk.exe".into(),
+            endpoint: "pipe-1".into(),
+            token: "secret".into(),
+        };
+        let cmd = command(&target, false, &askpass);
+        let env = env(&cmd);
+        for pair in [
+            ("SSH_ASKPASS", "C:/vexdesk.exe"),
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("VEXDESK_ASKPASS", "pipe-1"),
+            ("VEXDESK_ASKPASS_TOKEN", "secret"),
+        ] {
+            assert!(env.contains(&(pair.0.into(), pair.1.into())), "{pair:?}");
+        }
+        assert!(!args(&cmd).iter().any(|a| a.contains("BatchMode")));
     }
 
     #[test]
     fn the_host_cannot_supply_ssh_options() {
         let target = SshTarget::new("-oProxyCommand=touch /tmp/unwanted");
-        let args = args(&command(&target, true));
+        let args = args(&command(&target, true, &Askpass::default()));
         let host = args.iter().position(|a| *a == target.host).unwrap();
         assert_eq!(args[host - 1], "--");
         assert_eq!(args[host + 1..], ["gliff-server", "--stdio"]);
@@ -224,8 +240,9 @@ mod tests {
     #[test]
     fn a_new_host_key_is_accepted_only_when_asked() {
         let target = SshTarget::new("ana@machine");
-        assert!(args(&command(&target, true)).contains(&"StrictHostKeyChecking=accept-new".into()));
-        assert!(!args(&command(&target, false))
+        assert!(args(&command(&target, true, &Askpass::default()))
+            .contains(&"StrictHostKeyChecking=accept-new".into()));
+        assert!(!args(&command(&target, false, &Askpass::default()))
             .iter()
             .any(|a| a.starts_with("StrictHostKeyChecking")));
     }
