@@ -19,6 +19,8 @@ tracing-subscriber.workspace = true
 gliff-proto.workspace = true
 gliff-transport.workspace = true
 gliff-sw.workspace = true
+serde.workspace = true
+toml = "1"
 # X11 only on Linux. Their default `wayland-dlopen` would, through workspace
 # feature unification, switch every gliff crate's wayland-client to libwayland
 # opened with dlopen, which the Nix build sandbox (and a NixOS install) cannot

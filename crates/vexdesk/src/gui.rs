@@ -13,14 +13,36 @@ use gliff_sw::BgraFrame;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
+use crate::machines::Status;
 use crate::view::{self, Fit};
 
-/// What the window shows.
-pub enum Scene<'a> {
+/// The tab bar's height, in logical pixels. The picture goes below it.
+pub const TAB_BAR: f32 = 32.0;
+
+/// What the window shows: a tab bar, when there are tabs, over the body.
+pub struct Scene<'a> {
+    pub tabs: Vec<(&'a str, &'a Status)>,
+    /// The tab on screen, or `None` for the start screen.
+    pub shown: Option<&'a str>,
+    /// Offer the + that goes back to the start screen.
+    pub add: bool,
+    pub body: Body<'a>,
+}
+
+pub enum Body<'a> {
+    /// The address bar.
+    Start,
     /// The remote picture, filling this part of the window (window pixels).
     Picture(Fit),
     /// A line for the user: connecting, or why the connection failed.
     Message(&'a str),
+}
+
+/// What the user asked for in this frame.
+pub enum Action {
+    /// Connect to this address, or show (and retry) its tab.
+    Connect(String),
+    StartScreen,
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -30,6 +52,8 @@ pub struct Gui {
     state: egui_winit::State,
     painter: Painter,
     video: Option<Video>,
+    /// What is typed in the address bar.
+    address: String,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -80,6 +104,7 @@ impl Gui {
             state,
             painter,
             video: None,
+            address: String::new(),
             repaint_at: None,
         })
     }
@@ -163,31 +188,46 @@ impl Gui {
         }
     }
 
-    /// Draw `scene`. egui's platform output (cursor, clipboard, IME) is not
-    /// applied: the cursor is the remote's and the clipboard is `clip.rs`'s.
-    pub fn paint(&mut self, window: &Arc<Window>, scene: Scene) {
+    /// Draw `scene`, and say what the user clicked or typed. egui's
+    /// platform output (cursor, clipboard, IME) is not applied: the cursor is
+    /// the remote's and the clipboard is `clip.rs`'s.
+    pub fn paint(&mut self, window: &Arc<Window>, scene: Scene) -> Option<Action> {
         let input = self.state.take_egui_input(window);
         let video = self.video.as_ref().map(|v| v.id);
-        let mut out = self.ctx.run_ui(input, |ui| match scene {
-            Scene::Picture(fit) => {
-                let frame = egui::Frame::NONE.fill(Color32::BLACK);
-                egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-                    if let Some(id) = video {
-                        let fit = view::snap(&fit);
-                        let ppp = f64::from(ui.ctx().pixels_per_point());
-                        let rect = Rect::from_min_size(
-                            Pos2::new((fit.x / ppp) as f32, (fit.y / ppp) as f32),
-                            egui::vec2((fit.w / ppp) as f32, (fit.h / ppp) as f32),
-                        );
-                        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                        ui.painter().image(id, rect, uv, Color32::WHITE);
-                    }
-                });
+        let address = &mut self.address;
+        let mut action = None;
+        let mut out = self.ctx.run_ui(input, |ui| {
+            if !scene.tabs.is_empty() {
+                egui::Panel::top("tabs")
+                    .exact_size(TAB_BAR)
+                    .show(ui, |ui| tab_bar(ui, &scene, &mut action));
             }
-            Scene::Message(text) => {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.centered_and_justified(|ui| ui.label(text));
-                });
+            match &scene.body {
+                Body::Picture(fit) => {
+                    let frame = egui::Frame::NONE.fill(Color32::BLACK);
+                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                        if let Some(id) = video {
+                            let fit = view::snap(fit);
+                            let ppp = f64::from(ui.ctx().pixels_per_point());
+                            let rect = Rect::from_min_size(
+                                Pos2::new((fit.x / ppp) as f32, (fit.y / ppp) as f32),
+                                egui::vec2((fit.w / ppp) as f32, (fit.h / ppp) as f32),
+                            );
+                            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                            ui.painter().image(id, rect, uv, Color32::WHITE);
+                        }
+                    });
+                }
+                Body::Message(text) => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.centered_and_justified(|ui| ui.label(*text));
+                    });
+                }
+                Body::Start => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        start_screen(ui, address, &mut action);
+                    });
+                }
             }
         });
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -210,5 +250,67 @@ impl Gui {
         } else {
             self.repaint_at = Instant::now().checked_add(delay);
         }
+        action
     }
+}
+
+/// A tab per Machine, then the + while it is offered.
+fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
+    ui.horizontal_centered(|ui| {
+        for &(machine, status) in &scene.tabs {
+            // Words, not symbols: egui's built-in fonts lack most of them.
+            let (label, hint) = match status {
+                Status::Connecting => (format!("{machine} …"), "Connecting"),
+                Status::Connected => (machine.to_owned(), "Connected"),
+                Status::Failed(_) => (format!("{machine} (not connected)"), "Click to try again"),
+            };
+            let selected = scene.shown == Some(machine);
+            let tab = ui.selectable_label(selected, label).on_hover_text(hint);
+            if tab.clicked() {
+                *action = Some(Action::Connect(machine.to_owned()));
+            }
+        }
+        if scene.add {
+            let add = ui
+                .selectable_label(scene.shown.is_none(), "+")
+                .on_hover_text("Connect to a Machine");
+            if add.clicked() {
+                *action = Some(Action::StartScreen);
+            }
+        }
+    });
+}
+
+/// The address bar: Enter or Connect connects to what was typed.
+fn start_screen(ui: &mut egui::Ui, address: &mut String, action: &mut Option<Action>) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() / 3.0).max(0.0));
+        ui.heading("VexDesk");
+        ui.add_space(12.0);
+        ui.label("Connect to a Machine");
+        ui.add_space(8.0);
+        let mut connect = false;
+        ui.horizontal(|ui| {
+            // Centre the address bar and its button as one row.
+            let width = 320.0_f32.min(ui.available_width() - 90.0).max(120.0);
+            ui.add_space(((ui.available_width() - width - 90.0) / 2.0).max(0.0));
+            let field = ui.add(
+                egui::TextEdit::singleline(address)
+                    .hint_text("user@host")
+                    .desired_width(width),
+            );
+            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                connect = true;
+            }
+            if ui.memory(|m| m.focused().is_none()) {
+                field.request_focus();
+            }
+            if ui.button("Connect").clicked() {
+                connect = true;
+            }
+        });
+        if connect && !address.trim().is_empty() {
+            *action = Some(Action::Connect(std::mem::take(address).trim().to_owned()));
+        }
+    });
 }

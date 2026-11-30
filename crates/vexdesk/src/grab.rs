@@ -180,12 +180,13 @@ fn handle(scancode: u32, extended: bool, pressed: bool, injected: bool) -> bool 
 pub struct Grab;
 
 impl Grab {
-    /// Install the hook. Keys go to `tx`; `on_release` is called, from the
-    /// hook thread, when the user presses the release hotkey.
-    pub fn install(tx: UnboundedSender<ClientMsg>, on_release: impl Fn() + Send + 'static) -> Self {
+    /// Install the hook, with no Session to send keys to yet (see
+    /// [`Grab::set_input`]). `on_release` is called, from the hook thread,
+    /// when the user presses the release hotkey.
+    pub fn install(on_release: impl Fn() + Send + 'static) -> Self {
         let shared = Mutex::new(Shared {
             filter: Filter::default(),
-            tx: Some(tx),
+            tx: None,
             on_release: Box::new(on_release),
         });
         if SHARED.set(shared).is_ok() {
@@ -207,12 +208,12 @@ impl Grab {
         }
     }
 
-    /// Stop grabbing and let go of the input channel, which the session
-    /// needs to see closed to end.
-    pub fn close(&self) {
+    /// Stop grabbing, and send keys to `tx` from now on. `None` lets go of
+    /// the Session's input channel, which it needs to see closed to end.
+    pub fn set_input(&self, tx: Option<UnboundedSender<ClientMsg>>) {
         self.set_active(false);
         if let Some(mut s) = shared() {
-            s.tx = None;
+            s.tx = tx;
         }
     }
 }

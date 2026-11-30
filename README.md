@@ -79,8 +79,11 @@ video, mouse, keyboard, text clipboard and cursor. Super and Alt+Tab go to the
 remote; Shift+Esc gives the keyboard back to Windows and a click takes it
 again. It needs the Windows OpenSSH client (built into Windows 10 and 11).
 The viewer has no console window, so for now it logs in with an ssh key or
-agent only; a password prompt in the app comes later. Errors show in the
-window, and the log is `%LOCALAPPDATA%\VexDesk\vexdesk.log`.
+agent only; a password prompt in the app comes later. With no address it
+opens on a start screen with an address bar; `vexdesk user@host` opens that
+Machine's tab. Errors show in the tab, the Machines are kept in
+`%APPDATA%\VexDesk\config.toml` (the Linux viewer's format), and the log is
+`%LOCALAPPDATA%\VexDesk\vexdesk.log`.
 
 Pushing a tag `win-v<version>` (say `win-v0.1.0`) builds and
 publishes `vexdesk-<version>-x86_64-windows.zip`. These tags are the viewer's own and
