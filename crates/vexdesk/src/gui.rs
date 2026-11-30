@@ -258,15 +258,14 @@ impl Gui {
 fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
     ui.horizontal_centered(|ui| {
         for &(machine, status) in &scene.tabs {
-            let (mark, hint) = match status {
-                Status::Connecting => ("…", "Connecting"),
-                Status::Connected => ("●", "Connected"),
-                Status::Failed(_) => ("✖", "Not connected: click to try again"),
+            // Words, not symbols: egui's built-in fonts lack most of them.
+            let (label, hint) = match status {
+                Status::Connecting => (format!("{machine} …"), "Connecting"),
+                Status::Connected => (machine.to_owned(), "Connected"),
+                Status::Failed(_) => (format!("{machine} (not connected)"), "Click to try again"),
             };
             let selected = scene.shown == Some(machine);
-            let tab = ui
-                .selectable_label(selected, format!("{mark} {machine}"))
-                .on_hover_text(hint);
+            let tab = ui.selectable_label(selected, label).on_hover_text(hint);
             if tab.clicked() {
                 *action = Some(Action::Connect(machine.to_owned()));
             }

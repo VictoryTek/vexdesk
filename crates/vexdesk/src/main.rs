@@ -653,7 +653,10 @@ impl ApplicationHandler<UiEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let (Some(window), Some(gui)) = (&self.window, &mut self.gui) {
-            if gui.on_window_event(window, &event) {
+            // egui-winit asks for a repaint after every redraw too, which
+            // would draw forever; egui's own repaint requests come from
+            // `paint`.
+            if gui.on_window_event(window, &event) && event != WindowEvent::RedrawRequested {
                 window.request_redraw();
             }
         }
