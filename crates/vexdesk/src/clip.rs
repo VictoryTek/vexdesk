@@ -1,22 +1,28 @@
-//! Text clipboard between Windows and the remote.
+//! Clipboard between Windows and the remote: text, pictures and files.
 //!
-//! Nothing is pushed. When the Windows clipboard changes to text the session
-//! offers it; the remote asks for the bytes only when something there pastes.
-//! The other way round, a remote offer puts a *delayed* `CF_UNICODETEXT` on
-//! the Windows clipboard and Windows asks us to render it (`WM_RENDERFORMAT`)
-//! only when an application pastes, which is when the text is fetched.
+//! Nothing is pushed. When the Windows clipboard changes the session offers
+//! what it holds; the remote asks for the bytes only when something there
+//! pastes. The other way round, a remote offer puts *delayed* formats on the
+//! Windows clipboard and Windows asks us to render one (`WM_RENDERFORMAT`)
+//! only when an application pastes, which is when it is fetched.
+//!
+//! Text crosses as UTF-8, a picture (`CF_DIB`) as PNG, and copied files
+//! (`CF_HDROP`) as the offer's file list, served from disk; pasted files are
+//! fetched into a spool directory first and handed over as its paths.
 //!
 //! Two halves, joined by channels: a [`Bridge`] on the session's thread runs
 //! the shared transfer engine, and on Windows a thread of its own owns a
-//! hidden window that sees clipboard changes and renders on demand. Files and
-//! images are not forwarded yet; an offer without text withdraws ours.
+//! hidden window that sees clipboard changes and renders on demand.
 
 // Only Windows has a clipboard thread to talk to; elsewhere the crate just
 // has to build.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::cell::Cell;
+mod formats;
+
+use std::cell::{Cell, RefCell};
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
@@ -27,32 +33,85 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gliff_proto::clipboard::{forwardable_mimes, is_text_mime, MAX_ITEM, TEXT_MIME, WINDOW};
-use gliff_proto::{ClipboardItem, ClipboardMsg};
+use gliff_proto::{ClipboardFile, ClipboardItem, ClipboardMsg};
+use gliff_transport::clipboard::files::{
+    fetch_files, list_files, open_source, retire, LocalFiles, Spool,
+};
+use gliff_transport::clipboard::progress::Meter;
 use gliff_transport::clipboard::{Event, ReadSource, Transfers};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OnceCell};
 
-/// How long the Windows side waits for the local text to be read.
+/// How long the Windows side waits for the local text or picture to be read.
 const READ_WAIT: Duration = Duration::from_secs(10);
+/// The wire type of a picture.
+pub const PNG_MIME: &str = "image/png";
+
+/// What a clipboard offer holds, of the kinds forwarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kinds {
+    pub text: bool,
+    pub image: bool,
+    pub files: bool,
+}
+
+impl Kinds {
+    fn any(self) -> bool {
+        self.text || self.image || self.files
+    }
+
+    fn has(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Text => self.text,
+            Kind::Image => self.image,
+            Kind::Files => self.files,
+        }
+    }
+}
+
+/// One kind of clipboard content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Image,
+    Files,
+}
+
+/// The remote's content, fetched for a paste.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pasted {
+    Text(String),
+    /// A PNG.
+    Image(Vec<u8>),
+    /// The top-level pasted files and folders, in the spool.
+    Files(Vec<PathBuf>),
+}
 
 /// From the Windows clipboard thread to the session.
 pub enum FromWin {
-    /// The clipboard changed to something not ours: text we may offer, or
-    /// nothing we forward.
-    Local { text: bool },
-    /// An application pastes the remote's text: fetch it and answer.
+    /// The clipboard changed to something not ours: what of it may be
+    /// offered (nothing, when it holds nothing forwarded).
+    Local {
+        text: bool,
+        image: bool,
+        files: Vec<PathBuf>,
+    },
+    /// An application pastes the remote's `kind`: fetch it and answer.
     Paste {
         serial: u32,
-        reply: Sender<Result<String, String>>,
+        kind: Kind,
+        reply: Sender<Result<Pasted, String>>,
     },
 }
 
 /// From the session to the Windows clipboard thread.
 pub enum ToWin {
-    /// The remote's selection changed: put (or withdraw) delayed text.
-    Remote { serial: u32, text: bool },
-    /// Read the text now on the Windows clipboard, for the remote's request.
-    ReadText {
-        reply: oneshot::Sender<Option<String>>,
+    /// The remote's selection changed: put (or withdraw) delayed formats.
+    Remote { serial: u32, kinds: Kinds },
+    /// Read the text (as UTF-8) or the picture (as PNG) now on the Windows
+    /// clipboard, for the remote's request.
+    Read {
+        image: bool,
+        reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// Report the clipboard as it is, once the session is up.
     Resync,
@@ -131,6 +190,25 @@ pub fn start(events: mpsc::UnboundedSender<FromWin>) -> ClipHandle {
     }
 }
 
+/// The remote's current offer.
+struct RemoteOffer {
+    serial: u32,
+    kinds: Kinds,
+    files: Vec<ClipboardFile>,
+    /// The spooled top-level paths, fetched once per offer.
+    spooled: Rc<OnceCell<Vec<PathBuf>>>,
+    /// The picture, fetched once per offer, so a paste after one that gave
+    /// up waiting gets the same fetch.
+    picture: Rc<OnceCell<Vec<u8>>>,
+    spool: Option<Rc<Spool>>,
+}
+
+/// Where pasted files are spooled: under the temp directory, which on
+/// Windows is the user's own.
+fn spool_base() -> PathBuf {
+    std::env::temp_dir().join("vexdesk").join("clipboard")
+}
+
 /// The session's half: runs the transfer engine for the clipboard thread.
 pub struct Bridge {
     transfers: Transfers,
@@ -139,38 +217,47 @@ pub struct Bridge {
     /// still holds what we offered. Serial zero is a valid wire value, so it
     /// is an Option.
     local_serial: Rc<Cell<Option<u32>>>,
+    /// What that offer holds, and the files behind it.
+    local_kinds: Cell<Kinds>,
+    local_files: RefCell<LocalFiles>,
+    /// Bumped by every revocation, so files still being listed for an offer
+    /// are not offered once something newer has happened.
+    generation: Cell<u64>,
     /// Kept across revocations so a new offer never repeats a serial the
     /// remote still holds.
     last_serial: Cell<u32>,
-    /// The serial of the remote's current text offer, if it has one.
-    remote_serial: Cell<Option<u32>>,
+    /// The remote's current offer, if it has one.
+    remote: RefCell<Option<RemoteOffer>>,
     /// The Machine is on screen. Only then is the local clipboard offered,
     /// as the Linux Viewer does.
     shown: Cell<bool>,
 }
 
 impl Bridge {
-    pub fn new(transfers: Transfers, win: WinTx, shown: bool) -> Self {
-        Self {
+    pub fn new(transfers: Transfers, win: WinTx, shown: bool) -> Rc<Self> {
+        Rc::new(Self {
             transfers,
             win,
             local_serial: Rc::new(Cell::new(None)),
+            local_kinds: Cell::new(Kinds::default()),
+            local_files: RefCell::default(),
+            generation: Cell::new(0),
             last_serial: Cell::new(0),
-            remote_serial: Cell::new(None),
+            remote: RefCell::new(None),
             shown: Cell::new(shown),
-        }
+        })
     }
 
     /// The Machine's tab was shown or left. Shown, it is offered the
     /// clipboard as it is now; left, it loses the offer.
-    pub fn set_shown(&self, shown: bool) {
+    pub fn set_shown(self: &Rc<Self>, shown: bool) {
         if self.shown.replace(shown) == shown {
             return;
         }
         if shown {
             self.resync();
         } else {
-            self.offer_local(false);
+            self.offer_local(false, false, Vec::new());
         }
     }
 
@@ -183,6 +270,7 @@ impl Bridge {
     /// it and stop what is being served.
     fn revoke_local(&self) {
         self.local_serial.set(None);
+        self.generation.set(self.generation.get().wrapping_add(1));
         self.transfers.abort_serving();
     }
 
@@ -196,12 +284,24 @@ impl Bridge {
                 // The remote's selection now holds the clipboard, so ours is
                 // no longer on offer.
                 self.revoke_local();
-                let text = mime_types.iter().any(|m| is_text_mime(m));
-                if !files.is_empty() && !text {
-                    tracing::info!("the remote copied files; only text is forwarded for now");
+                let kinds = Kinds {
+                    text: mime_types.iter().any(|m| is_text_mime(m)),
+                    image: mime_types.iter().any(|m| m == PNG_MIME),
+                    files: !files.is_empty(),
+                };
+                let previous = self.remote.replace(Some(RemoteOffer {
+                    serial,
+                    kinds,
+                    files,
+                    spooled: Rc::default(),
+                    picture: Rc::default(),
+                    spool: None,
+                }));
+                // An application may still be reading the old files.
+                if let Some(spool) = previous.and_then(|p| p.spool) {
+                    retire(spool);
                 }
-                self.remote_serial.set(text.then_some(serial));
-                self.win.send(ToWin::Remote { serial, text });
+                self.win.send(ToWin::Remote { serial, kinds });
             }
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
@@ -209,21 +309,62 @@ impl Bridge {
     }
 
     fn on_request(&self, id: u32, serial: u32, item: ClipboardItem) {
-        let wants_text = matches!(&item, ClipboardItem::Mime(m) if is_text_mime(m));
-        if self.local_serial.get() != Some(serial) || !wants_text {
+        let kinds = self.local_kinds.get();
+        if self.local_serial.get() != Some(serial) {
             tracing::debug!(id, serial, "clipboard request refused");
             self.transfers.refuse(id);
             return;
         }
+        match &item {
+            ClipboardItem::Mime(m) if kinds.text && is_text_mime(m) => {
+                self.serve_read(id, serial, false)
+            }
+            ClipboardItem::Mime(m) if kinds.image && m == PNG_MIME => {
+                self.serve_read(id, serial, true)
+            }
+            ClipboardItem::File(_) => {
+                let Some(path) = self.local_files.borrow().path_for(&item).map(PathBuf::from)
+                else {
+                    self.transfers.refuse(id);
+                    return;
+                };
+                let transfers = self.transfers.clone();
+                let current = self.local_serial.clone();
+                tokio::task::spawn_local(async move {
+                    let opened = open_source(&path).await;
+                    // A revocation while the file opened has nothing to
+                    // abort yet, so it is caught here instead.
+                    if current.get() != Some(serial) {
+                        transfers.refuse(id);
+                        return;
+                    }
+                    match opened {
+                        Ok(src) => transfers.serve(id, src),
+                        Err(e) => {
+                            tracing::warn!(id, path = %path.display(), error = %e, "clipboard file open failed");
+                            transfers.refuse(id);
+                        }
+                    }
+                });
+            }
+            ClipboardItem::Mime(_) => {
+                tracing::debug!(id, serial, "clipboard request for a type not offered");
+                self.transfers.refuse(id);
+            }
+        }
+    }
+
+    /// Serve the text or the picture the clipboard thread reads now.
+    fn serve_read(&self, id: u32, serial: u32, image: bool) {
         let (reply, rx) = oneshot::channel();
-        if !self.win.send(ToWin::ReadText { reply }) {
+        if !self.win.send(ToWin::Read { image, reply }) {
             self.transfers.refuse(id);
             return;
         }
         let transfers = self.transfers.clone();
         let current = self.local_serial.clone();
         tokio::task::spawn_local(async move {
-            let text = tokio::time::timeout(READ_WAIT, rx)
+            let bytes = tokio::time::timeout(READ_WAIT, rx)
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -233,75 +374,172 @@ impl Bridge {
                 transfers.refuse(id);
                 return;
             }
-            match text {
-                Some(t) if t.len() as u64 <= MAX_ITEM => {
-                    transfers.serve(id, ReadSource(Cursor::new(t.into_bytes())));
+            match bytes {
+                Some(b) if b.len() as u64 <= MAX_ITEM => {
+                    transfers.serve(id, ReadSource(Cursor::new(b)));
                 }
                 _ => transfers.refuse(id),
             }
         });
     }
 
-    /// Offer the local text, or withdraw the offer, replacing the last one.
-    fn offer_local(&self, text: bool) {
+    /// Offer what the local clipboard holds, or withdraw the offer,
+    /// replacing the last one. Copied files are listed off this thread
+    /// first, as a big folder takes a while.
+    fn offer_local(self: &Rc<Self>, text: bool, image: bool, files: Vec<PathBuf>) {
         self.revoke_local();
+        if files.is_empty() {
+            self.publish(text, image, LocalFiles::default());
+            return;
+        }
+        let generation = self.generation.get();
+        let this = Rc::clone(self);
+        tokio::task::spawn_local(async move {
+            let listed = match tokio::task::spawn_blocking(move || list_files(&files)).await {
+                Ok(Ok(listed)) => listed,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "the copied files are not offered");
+                    LocalFiles::default()
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "listing the copied files failed");
+                    LocalFiles::default()
+                }
+            };
+            if this.generation.get() == generation {
+                this.publish(text, image, listed);
+            }
+        });
+    }
+
+    /// Send the offer; an empty one withdraws the previous one.
+    fn publish(&self, text: bool, image: bool, files: LocalFiles) {
         let serial = self.last_serial.get().wrapping_add(1);
         self.last_serial.set(serial);
-        if text {
+        let kinds = Kinds {
+            text,
+            image,
+            files: !files.entries.is_empty(),
+        };
+        if kinds.any() {
             self.local_serial.set(Some(serial));
         }
-        // An empty offer withdraws the previous one.
-        let mime_types = if text {
+        self.local_kinds.set(kinds);
+        let entries = files.entries.clone();
+        *self.local_files.borrow_mut() = files;
+        let mut mime_types = if text {
             forwardable_mimes(&[TEXT_MIME.to_string()])
         } else {
             Vec::new()
         };
+        if image {
+            mime_types.push(PNG_MIME.to_string());
+        }
         let transfers = self.transfers.clone();
         tokio::task::spawn_local(async move {
             let _ = transfers
                 .send(ClipboardMsg::Offer {
                     serial,
                     mime_types,
-                    files: Vec::new(),
+                    files: entries,
                 })
                 .await;
         });
     }
 
-    pub fn on_win(&self, event: FromWin) {
+    pub fn on_win(self: &Rc<Self>, event: FromWin) {
         match event {
-            FromWin::Local { text } if self.shown.get() => self.offer_local(text),
-            FromWin::Local { .. } => self.revoke_local(),
-            FromWin::Paste { serial, reply } => {
-                if self.remote_serial.get() != Some(serial) {
-                    let _ = reply.send(Err("the offer was replaced".into()));
-                    return;
-                }
-                let transfers = self.transfers.clone();
-                tokio::task::spawn_local(async move {
-                    let (sink, mut chunks) = mpsc::channel::<Bytes>(WINDOW as usize + 2);
-                    let collect = async {
-                        let mut all = Vec::new();
-                        while let Some(c) = chunks.recv().await {
-                            all.extend_from_slice(&c);
-                        }
-                        all
-                    };
-                    let fetch = transfers.fetch(
-                        ClipboardItem::Mime(TEXT_MIME.to_string()),
-                        serial,
-                        sink,
-                        Some(MAX_ITEM),
-                    );
-                    let (fetched, bytes) = tokio::join!(fetch, collect);
-                    let result = fetched.map_err(|e| e.to_string()).and_then(|_| {
-                        String::from_utf8(bytes).map_err(|_| "the text is not UTF-8".to_string())
-                    });
-                    let _ = reply.send(result);
-                });
+            FromWin::Local { text, image, files } if self.shown.get() => {
+                self.offer_local(text, image, files)
             }
+            FromWin::Local { .. } => self.revoke_local(),
+            FromWin::Paste {
+                serial,
+                kind,
+                reply,
+            } => self.paste(serial, kind, reply),
         }
     }
+
+    /// An application pastes the remote's `kind`: fetch it.
+    fn paste(&self, serial: u32, kind: Kind, reply: Sender<Result<Pasted, String>>) {
+        let mut remote = self.remote.borrow_mut();
+        let Some(offer) = remote
+            .as_mut()
+            .filter(|o| o.serial == serial && o.kinds.has(kind))
+        else {
+            let _ = reply.send(Err("the offer was replaced".into()));
+            return;
+        };
+        let transfers = self.transfers.clone();
+        match kind {
+            Kind::Text => {}
+            Kind::Image => {
+                let picture = offer.picture.clone();
+                tokio::task::spawn_local(async move {
+                    let result = picture
+                        .get_or_try_init(|| fetch_bytes(&transfers, PNG_MIME, serial))
+                        .await
+                        .map(|png| Pasted::Image(png.clone()));
+                    let _ = reply.send(result);
+                });
+                return;
+            }
+            Kind::Files => {
+                if offer.spool.is_none() {
+                    match Spool::create_in(&spool_base()) {
+                        Ok(s) => offer.spool = Some(Rc::new(s)),
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("clipboard spool: {e}")));
+                            return;
+                        }
+                    }
+                }
+                let files = offer.files.clone();
+                let spooled = offer.spooled.clone();
+                let spool = offer.spool.clone().expect("just created");
+                tokio::task::spawn_local(async move {
+                    let meter = Meter::default();
+                    let result = spooled
+                        .get_or_try_init(|| fetch_files(&transfers, &files, serial, &spool, &meter))
+                        .await
+                        .map(|paths| Pasted::Files(paths.clone()))
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(result);
+                });
+                return;
+            }
+        }
+        tokio::task::spawn_local(async move {
+            let result = fetch_bytes(&transfers, TEXT_MIME, serial)
+                .await
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|_| "the text is not UTF-8".to_string())
+                })
+                .map(Pasted::Text);
+            let _ = reply.send(result);
+        });
+    }
+}
+
+/// Fetch one item of the remote's offer into memory.
+async fn fetch_bytes(transfers: &Transfers, mime: &str, serial: u32) -> Result<Vec<u8>, String> {
+    let (sink, mut chunks) = mpsc::channel::<Bytes>(WINDOW as usize + 2);
+    let collect = async {
+        let mut all = Vec::new();
+        while let Some(c) = chunks.recv().await {
+            all.extend_from_slice(&c);
+        }
+        all
+    };
+    let fetch = transfers.fetch(
+        ClipboardItem::Mime(mime.to_string()),
+        serial,
+        sink,
+        Some(MAX_ITEM),
+    );
+    let (fetched, bytes) = tokio::join!(fetch, collect);
+    fetched.map(|_| bytes).map_err(|e| e.to_string())
 }
 
 // The wire carries "\n" line ends and UTF-8; Windows text is "\r\n" UTF-16
@@ -333,6 +571,9 @@ fn to_windows_text(text: &str) -> Vec<u16> {
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::Receiver;
     use std::sync::Arc;
@@ -354,22 +595,31 @@ mod win {
         RegisterClassW, HWND_MESSAGE, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_RENDERFORMAT, WNDCLASSW,
     };
 
-    use super::{from_windows_text, to_windows_text, FromWin, ToWin};
+    use super::formats::{dib_to_png, dropfiles, parse_dropfiles, png_to_dib};
+    use super::{from_windows_text, to_windows_text, FromWin, Kind, Kinds, Pasted, ToWin};
 
+    const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
     /// How long a paste waits for the remote's text before it gives up.
     const PASTE_WAIT: Duration = Duration::from_secs(10);
+    /// How long a paste waits for a picture or files. Windows gives up on a
+    /// delayed render after 30 s; the fetch goes on after this, and files
+    /// fetched for the offer are there at once for the next paste.
+    const LONG_PASTE_WAIT: Duration = Duration::from_secs(25);
 
     struct State {
         rx: Receiver<ToWin>,
         events: UnboundedSender<FromWin>,
-        /// The serial of the remote text now on offer on the clipboard.
-        remote_serial: Option<u32>,
+        /// The serial of the remote offer now on the clipboard, and what of
+        /// it is there.
+        remote: Option<(u32, Kinds)>,
         /// Password managers mark what they copy with this format.
         exclude: u32,
-        /// The clipboard sequence number of the text last offered, or 0 when
-        /// what is on it is not on offer. A read of any other state is
-        /// refused, so a copy made since (a password, say) is never served.
+        /// The clipboard sequence number of the text or picture last
+        /// offered, or 0 when what is on it is not on offer. A read of any
+        /// other state is refused, so a copy made since (a password, say) is
+        /// never served.
         offered_seq: u32,
     }
 
@@ -382,6 +632,15 @@ mod win {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    /// The clipboard format a kind is put on the clipboard as.
+    fn format(kind: Kind) -> u32 {
+        match kind {
+            Kind::Text => CF_UNICODETEXT,
+            Kind::Image => CF_DIB,
+            Kind::Files => CF_HDROP,
+        }
     }
 
     /// Wake the thread so it drains its command queue.
@@ -456,7 +715,7 @@ mod win {
                 *s.borrow_mut() = Some(State {
                     rx,
                     events,
-                    remote_serial: None,
+                    remote: None,
                     exclude,
                     offered_seq: 0,
                 });
@@ -492,8 +751,11 @@ mod win {
                 true
             }
             WM_RENDERFORMAT => {
-                if wparam as u32 == CF_UNICODETEXT {
-                    render_text();
+                let kind = [Kind::Text, Kind::Image, Kind::Files]
+                    .into_iter()
+                    .find(|&k| format(k) == wparam as u32);
+                if let Some(kind) = kind {
+                    render(kind);
                 }
                 true
             }
@@ -516,20 +778,31 @@ mod win {
     fn pump(hwnd: HWND) {
         while let Some(cmd) = next_command() {
             match cmd {
-                ToWin::Remote { serial, text } => {
+                ToWin::Remote { serial, kinds } => {
                     STATE.with(|s| {
                         if let Some(s) = s.borrow_mut().as_mut() {
-                            s.remote_serial = text.then_some(serial);
+                            s.remote = kinds.any().then_some((serial, kinds));
                         }
                     });
-                    if text {
-                        offer_delayed_text(hwnd);
+                    if kinds.any() {
+                        offer_delayed(hwnd, kinds);
                     } else {
                         clear_if_ours(hwnd);
                     }
                 }
-                ToWin::ReadText { reply } => {
-                    let _ = reply.send(read_text(hwnd));
+                ToWin::Read { image, reply } => {
+                    let read = if image {
+                        read_offered(hwnd, CF_DIB).and_then(|dib| dib_to_png(&dib))
+                    } else {
+                        read_offered(hwnd, CF_UNICODETEXT).map(|bytes| {
+                            let units: Vec<u16> = bytes
+                                .chunks_exact(2)
+                                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            from_windows_text(&units).into_bytes()
+                        })
+                    };
+                    let _ = reply.send(read);
                 }
                 ToWin::Resync => report_local(hwnd),
                 ToWin::Quit => {
@@ -559,6 +832,11 @@ mod win {
         unsafe { GetClipboardOwner() == hwnd }
     }
 
+    fn available(format: u32) -> bool {
+        // SAFETY: format queries take no pointers.
+        unsafe { IsClipboardFormatAvailable(format) != 0 }
+    }
+
     /// Tell the session what the clipboard holds, unless it is ours.
     fn report_local(hwnd: HWND) {
         if owner_is_us(hwnd) {
@@ -570,30 +848,37 @@ mod win {
         // content that this number would then vouch for.
         // SAFETY: takes no arguments.
         let seq = unsafe { GetClipboardSequenceNumber() };
-        // SAFETY: format queries take no pointers.
-        let text = unsafe {
-            IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
-                && !(exclude != 0 && IsClipboardFormatAvailable(exclude) != 0)
+        let excluded = exclude != 0 && available(exclude);
+        let text = !excluded && available(CF_UNICODETEXT);
+        let image = !excluded && available(CF_DIB);
+        let files = if !excluded && available(CF_HDROP) {
+            read_files(hwnd, seq, exclude)
+        } else {
+            Vec::new()
         };
         STATE.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {
-                s.offered_seq = if text { seq } else { 0 };
-                let _ = s.events.send(FromWin::Local { text });
+                s.offered_seq = if text || image { seq } else { 0 };
+                let _ = s.events.send(FromWin::Local { text, image, files });
             }
         });
     }
 
-    /// Own the clipboard with text that is rendered only when pasted.
-    fn offer_delayed_text(hwnd: HWND) {
+    /// Own the clipboard with formats that are rendered only when pasted.
+    fn offer_delayed(hwnd: HWND, kinds: Kinds) {
         if !open(hwnd) {
-            tracing::warn!("clipboard busy; the remote's text was not offered");
+            tracing::warn!("clipboard busy; the remote's copy was not offered");
             return;
         }
         // SAFETY: we have the clipboard open; a null handle promises the
         // data later, in WM_RENDERFORMAT.
         unsafe {
             EmptyClipboard();
-            SetClipboardData(CF_UNICODETEXT, std::ptr::null_mut());
+            for kind in [Kind::Text, Kind::Image, Kind::Files] {
+                if kinds.has(kind) {
+                    SetClipboardData(format(kind), std::ptr::null_mut());
+                }
+            }
             CloseClipboard();
         }
     }
@@ -609,65 +894,136 @@ mod win {
         }
     }
 
-    /// The text on the clipboard, or None if there is none or it is ours.
-    fn read_text(hwnd: HWND) -> Option<String> {
+    /// The bytes of `format` on the open clipboard.
+    fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+        // SAFETY: the caller has the clipboard open, so the handle stays
+        // valid until it is closed; the lock gives a pointer to GlobalSize
+        // bytes, read no further than that.
+        unsafe {
+            let handle = GetClipboardData(format);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, GlobalSize(handle)).to_vec();
+            GlobalUnlock(handle);
+            Some(bytes)
+        }
+    }
+
+    /// The bytes of `format`, or None if it is ours or no longer the
+    /// content that was offered.
+    fn read_offered(hwnd: HWND, format: u32) -> Option<Vec<u8>> {
         if owner_is_us(hwnd) || !open(hwnd) {
             return None;
         }
         let offered = STATE.with(|s| s.borrow().as_ref().map_or(0, |s| s.offered_seq));
         // SAFETY: takes no arguments.
-        if offered == 0 || offered != unsafe { GetClipboardSequenceNumber() } {
-            // SAFETY: the clipboard is open.
-            unsafe { CloseClipboard() };
-            return None;
-        }
-        // SAFETY: the clipboard is open, so the handle stays valid until it
-        // is closed; the lock gives a pointer to GlobalSize bytes, read as
-        // UTF-16 units no further than that.
-        let text = unsafe {
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            let mut text = None;
-            if !handle.is_null() {
-                let ptr = GlobalLock(handle);
-                if !ptr.is_null() {
-                    let units = GlobalSize(handle) / 2;
-                    text = Some(from_windows_text(std::slice::from_raw_parts(
-                        ptr as *const u16,
-                        units,
-                    )));
-                    GlobalUnlock(handle);
-                }
-            }
-            CloseClipboard();
-            text
+        let current = unsafe { GetClipboardSequenceNumber() };
+        let bytes = if offered != 0 && offered == current {
+            clipboard_bytes(format)
+        } else {
+            None
         };
-        text
+        // SAFETY: the clipboard is open.
+        unsafe { CloseClipboard() };
+        bytes
     }
 
-    /// An application pastes: get the remote's text and hand it over. The
-    /// requester has the clipboard open, so there is no OpenClipboard here.
-    fn render_text() {
+    /// The paths of the files copied in Explorer, if the clipboard is still
+    /// the content of `seq` and not marked excluded.
+    fn read_files(hwnd: HWND, seq: u32, exclude: u32) -> Vec<PathBuf> {
+        if !open(hwnd) {
+            return Vec::new();
+        }
+        // The clipboard cannot change while it is open, so the checks hold
+        // for what is read under them.
+        // SAFETY: takes no arguments.
+        let same = seq == unsafe { GetClipboardSequenceNumber() };
+        let block = if same && !(exclude != 0 && available(exclude)) {
+            clipboard_bytes(CF_HDROP)
+        } else {
+            None
+        };
+        // SAFETY: the clipboard is open.
+        unsafe { CloseClipboard() };
+        parse_dropfiles(&block.unwrap_or_default())
+            .into_iter()
+            .map(|p| PathBuf::from(OsString::from_wide(&p)))
+            .collect()
+    }
+
+    /// An application pastes: get the remote's content and hand it over.
+    /// The requester has the clipboard open, so there is no OpenClipboard
+    /// here.
+    fn render(kind: Kind) {
         let Some((serial, events)) = STATE.with(|s| {
             let s = s.borrow();
             let s = s.as_ref()?;
-            Some((s.remote_serial?, s.events.clone()))
+            let (serial, kinds) = s.remote?;
+            kinds.has(kind).then(|| (serial, s.events.clone()))
         }) else {
             return;
         };
         let (reply, answer) = std::sync::mpsc::channel();
-        if events.send(FromWin::Paste { serial, reply }).is_err() {
+        if events
+            .send(FromWin::Paste {
+                serial,
+                kind,
+                reply,
+            })
+            .is_err()
+        {
             return;
         }
-        let Ok(Ok(text)) = answer.recv_timeout(PASTE_WAIT) else {
-            return;
+        let pasted = match kind {
+            Kind::Text => answer.recv_timeout(PASTE_WAIT).ok(),
+            Kind::Image | Kind::Files => {
+                let answer = answer.recv_timeout(LONG_PASTE_WAIT).ok();
+                if answer.is_none() {
+                    tracing::warn!(?kind, "the remote's copy is still on its way; paste again");
+                }
+                answer
+            }
         };
-        let units = to_windows_text(&text);
-        let bytes = units.len() * 2;
-        // SAFETY: a moveable block of exactly `bytes` bytes is filled under
-        // its lock and then handed to the clipboard, which owns it on
+        let bytes = match pasted {
+            Some(Ok(Pasted::Text(text))) => to_windows_text(&text)
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect(),
+            Some(Ok(Pasted::Image(png))) => match png_to_dib(&png) {
+                Some(dib) => dib,
+                None => {
+                    tracing::warn!("the remote's picture does not decode");
+                    return;
+                }
+            },
+            Some(Ok(Pasted::Files(paths))) => {
+                let paths: Vec<Vec<u16>> = paths
+                    .iter()
+                    .map(|p| p.as_os_str().encode_wide().collect())
+                    .collect();
+                dropfiles(&paths)
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "paste from the remote failed");
+                return;
+            }
+            None => return,
+        };
+        set_data(format(kind), &bytes);
+    }
+
+    /// Hand `bytes` to the open clipboard as `format`.
+    fn set_data(format: u32, bytes: &[u8]) {
+        // SAFETY: a moveable block of exactly `bytes.len()` bytes is filled
+        // under its lock and then handed to the clipboard, which owns it on
         // success; on failure we free it.
         unsafe {
-            let block = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
             if block.is_null() {
                 return;
             }
@@ -676,9 +1032,9 @@ mod win {
                 GlobalFree(block);
                 return;
             }
-            std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, ptr as *mut u8, bytes);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
             GlobalUnlock(block);
-            if SetClipboardData(CF_UNICODETEXT, block).is_null() {
+            if SetClipboardData(format, block).is_null() {
                 GlobalFree(block);
             }
         }
@@ -699,6 +1055,24 @@ mod tests {
             .unwrap()
     }
 
+    /// A Windows copy of text, or of nothing forwarded.
+    fn copied(text: bool) -> FromWin {
+        FromWin::Local {
+            text,
+            image: false,
+            files: vec![],
+        }
+    }
+
+    /// The serial of the remote offer a paste may fetch `kind` from.
+    fn remote_serial(bridge: &Bridge, kind: Kind) -> Option<u32> {
+        let remote = bridge.remote.borrow();
+        remote
+            .as_ref()
+            .filter(|o| o.kinds.has(kind))
+            .map(|o| o.serial)
+    }
+
     #[test]
     fn text_crosses_with_the_right_line_ends() {
         let units: Vec<u16> = "a\r\nb\r\n\0junk".encode_utf16().collect();
@@ -717,7 +1091,7 @@ mod tests {
             let (out, _out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
-            bridge.on_win(FromWin::Local { text: true });
+            bridge.on_win(copied(true));
             assert_eq!(bridge.local_serial.get(), Some(1));
             bridge.on_peer(
                 ClipboardMsg::Offer {
@@ -728,12 +1102,12 @@ mod tests {
                 Bytes::new(),
             );
             assert_eq!(bridge.local_serial.get(), None);
-            assert_eq!(bridge.remote_serial.get(), Some(9));
+            assert_eq!(remote_serial(&bridge, Kind::Text), Some(9));
             assert!(matches!(
                 from_bridge.try_recv(),
                 Ok(ToWin::Remote {
                     serial: 9,
-                    text: true
+                    kinds: Kinds { text: true, .. }
                 })
             ));
         });
@@ -754,12 +1128,12 @@ mod tests {
                 },
                 Bytes::new(),
             );
-            assert_eq!(bridge.remote_serial.get(), None);
+            assert_eq!(remote_serial(&bridge, Kind::Text), None);
             assert!(matches!(
                 from_bridge.try_recv(),
                 Ok(ToWin::Remote {
                     serial: 3,
-                    text: false
+                    kinds: Kinds { text: false, .. }
                 })
             ));
         });
@@ -772,7 +1146,7 @@ mod tests {
             let (out, mut out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
-            bridge.on_win(FromWin::Local { text: true });
+            bridge.on_win(copied(true));
             let (m, _) = out_rx.recv().await.unwrap();
             match m {
                 ClipboardMsg::Offer {
@@ -786,7 +1160,7 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
-            bridge.on_win(FromWin::Local { text: false });
+            bridge.on_win(copied(false));
             let (m, _) = out_rx.recv().await.unwrap();
             assert_eq!(
                 m,
@@ -807,7 +1181,7 @@ mod tests {
             let (out, mut out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
-            bridge.on_win(FromWin::Local { text: true });
+            bridge.on_win(copied(true));
             let _offer = out_rx.recv().await.unwrap();
             // Stale serial.
             bridge.on_peer(
@@ -842,7 +1216,7 @@ mod tests {
             let (out, mut out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
-            bridge.on_win(FromWin::Local { text: true });
+            bridge.on_win(copied(true));
             let _offer = out_rx.recv().await.unwrap();
             bridge.on_peer(
                 ClipboardMsg::Request {
@@ -852,10 +1226,14 @@ mod tests {
                 },
                 Bytes::new(),
             );
-            let Ok(ToWin::ReadText { reply }) = from_bridge.try_recv() else {
+            let Ok(ToWin::Read {
+                image: false,
+                reply,
+            }) = from_bridge.try_recv()
+            else {
                 panic!("no read request");
             };
-            reply.send(Some("h\u{e9}llo".to_string())).unwrap();
+            reply.send(Some("h\u{e9}llo".as_bytes().to_vec())).unwrap();
             let (m, payload) = out_rx.recv().await.unwrap();
             assert!(matches!(
                 m,
@@ -886,7 +1264,11 @@ mod tests {
                 Bytes::new(),
             );
             let (reply, answer) = channel();
-            bridge.on_win(FromWin::Paste { serial: 5, reply });
+            bridge.on_win(FromWin::Paste {
+                serial: 5,
+                kind: Kind::Text,
+                reply,
+            });
             let (m, _) = out_rx.recv().await.unwrap();
             let ClipboardMsg::Request { id, serial, item } = m else {
                 panic!("no request");
@@ -906,7 +1288,7 @@ mod tests {
             // Let the fetch finish, then read what it answered.
             for _ in 0..50 {
                 if let Ok(r) = answer.try_recv() {
-                    assert_eq!(r, Ok("pasted \u{e9}".to_string()));
+                    assert_eq!(r, Ok(Pasted::Text("pasted \u{e9}".to_string())));
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -923,7 +1305,11 @@ mod tests {
             let (win, _from_bridge) = WinTx::detached();
             let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
             let (reply, answer) = channel();
-            bridge.on_win(FromWin::Paste { serial: 1, reply });
+            bridge.on_win(FromWin::Paste {
+                serial: 1,
+                kind: Kind::Text,
+                reply,
+            });
             assert!(answer.try_recv().unwrap().is_err());
         });
     }

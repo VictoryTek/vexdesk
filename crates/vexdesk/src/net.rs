@@ -913,6 +913,210 @@ mod tests {
         });
     }
 
+    /// What the clipboard thread is answered for a paste, waited for
+    /// without blocking so the session runs meanwhile.
+    async fn pasted(
+        answer: &std::sync::mpsc::Receiver<Result<crate::clip::Pasted, String>>,
+    ) -> crate::clip::Pasted {
+        for _ in 0..5000 {
+            if let Ok(r) = answer.try_recv() {
+                return r.expect("the paste failed");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("the paste was not answered");
+    }
+
+    /// The bytes of the transfer `id` the session serves, up to its end.
+    async fn served(server: &mut fake::FakeServer, id: u32) -> Vec<u8> {
+        let mut all = Vec::new();
+        loop {
+            let ClientMsg::ClipboardData {
+                id: got,
+                data_len,
+                done,
+                ..
+            } = server.recv().await
+            else {
+                panic!("no clipboard data");
+            };
+            assert_eq!(got, id);
+            all.extend_from_slice(&server.recv_payload(data_len).await);
+            if done {
+                return all;
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_and_a_picture_cross_the_clipboard_both_ways() {
+        use crate::clip::{FromWin, Kind, Kinds, Pasted};
+        use gliff_proto::{ClipboardFile, ClipboardItem};
+        let dir = std::env::temp_dir().join(format!("vexdesk-clip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
+
+            // A file copied in Explorer is offered and served from disk.
+            window.clipboard(FromWin::Local {
+                text: false,
+                image: false,
+                files: vec![dir.join("a.txt")],
+            });
+            let ClientMsg::ClipboardOffer {
+                serial,
+                mime_types,
+                files,
+            } = server.recv().await
+            else {
+                panic!("no offer of the file");
+            };
+            assert!(mime_types.is_empty());
+            let a = ClipboardFile {
+                path: "a.txt".into(),
+                size: 5,
+                dir: false,
+            };
+            assert_eq!(files, vec![a]);
+            server
+                .send(ServerMsg::ClipboardRequest {
+                    id: 2,
+                    serial,
+                    item: ClipboardItem::File(0),
+                })
+                .await;
+            assert_eq!(served(&mut server, 2).await, b"hello");
+
+            // A copied picture is offered as PNG and read when asked for.
+            window.clipboard(FromWin::Local {
+                text: false,
+                image: true,
+                files: vec![],
+            });
+            let ClientMsg::ClipboardOffer {
+                serial,
+                mime_types,
+                files,
+            } = server.recv().await
+            else {
+                panic!("no offer of the picture");
+            };
+            assert_eq!(mime_types, vec!["image/png".to_string()]);
+            assert!(files.is_empty());
+            server
+                .send(ServerMsg::ClipboardRequest {
+                    id: 4,
+                    serial,
+                    item: ClipboardItem::Mime("image/png".into()),
+                })
+                .await;
+            let ToWin::Read { image: true, reply } = window.clipboard_request().await else {
+                panic!("the picture was not read");
+            };
+            reply.send(Some(b"PNG bytes".to_vec())).unwrap();
+            assert_eq!(served(&mut server, 4).await, b"PNG bytes");
+
+            // The remote's file is put on the clipboard, and a paste spools it.
+            let b = ClipboardFile {
+                path: "b.txt".into(),
+                size: 3,
+                dir: false,
+            };
+            server
+                .send(ServerMsg::ClipboardOffer {
+                    serial: 7,
+                    mime_types: vec![],
+                    files: vec![b],
+                })
+                .await;
+            let files_only = Kinds {
+                files: true,
+                ..Kinds::default()
+            };
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 7, kinds } if kinds == files_only
+            ));
+            let (reply, answer) = std::sync::mpsc::channel();
+            window.clipboard(FromWin::Paste {
+                serial: 7,
+                kind: Kind::Files,
+                reply,
+            });
+            let ClientMsg::ClipboardRequest {
+                id,
+                serial: 7,
+                item: ClipboardItem::File(0),
+            } = server.recv().await
+            else {
+                panic!("no request for the remote's file");
+            };
+            let data = ServerMsg::ClipboardData {
+                id,
+                offset: 0,
+                data_len: 3,
+                done: true,
+            };
+            server.send_with_payloads(data, &[b"abc"]).await;
+            let Pasted::Files(paths) = pasted(&answer).await else {
+                panic!("not files");
+            };
+            assert_eq!(paths.len(), 1);
+            assert!(paths[0].ends_with("b.txt"));
+            assert_eq!(std::fs::read(&paths[0]).unwrap(), b"abc");
+
+            // The remote's picture is put on the clipboard and fetched when
+            // pasted.
+            server
+                .send(ServerMsg::ClipboardOffer {
+                    serial: 8,
+                    mime_types: vec!["image/png".into()],
+                    files: vec![],
+                })
+                .await;
+            let image_only = Kinds {
+                image: true,
+                ..Kinds::default()
+            };
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 8, kinds } if kinds == image_only
+            ));
+            let (reply, answer) = std::sync::mpsc::channel();
+            window.clipboard(FromWin::Paste {
+                serial: 8,
+                kind: Kind::Image,
+                reply,
+            });
+            let ClientMsg::ClipboardRequest {
+                id,
+                serial: 8,
+                item: ClipboardItem::Mime(mime),
+            } = server.recv().await
+            else {
+                panic!("no request for the remote's picture");
+            };
+            assert_eq!(mime, "image/png");
+            let data = ServerMsg::ClipboardData {
+                id,
+                offset: 0,
+                data_len: 3,
+                done: true,
+            };
+            server.send_with_payloads(data, &[b"img"]).await;
+            assert_eq!(pasted(&answer).await, Pasted::Image(b"img".to_vec()));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn closing_the_window_sends_its_bye_and_ends_the_session() {
         run_local(async {

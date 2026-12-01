@@ -19,6 +19,7 @@ tracing-subscriber.workspace = true
 gliff-proto.workspace = true
 gliff-transport.workspace = true
 gliff-sw.workspace = true
+png.workspace = true
 serde.workspace = true
 toml = "1"
 # X11 only on Linux. Their default `wayland-dlopen` would, through workspace
