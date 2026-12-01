@@ -659,7 +659,7 @@ mod win {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1065,13 +1065,18 @@ mod win {
         }
         let pasted = match kind {
             Kind::Text => answer.recv_timeout(PASTE_WAIT).ok(),
-            Kind::Image | Kind::Files => {
-                let answer = answer.recv_timeout(LONG_PASTE_WAIT).ok();
-                if answer.is_none() {
+            Kind::Image | Kind::Files => match answer.recv_timeout(LONG_PASTE_WAIT) {
+                Ok(answer) => Some(answer),
+                Err(RecvTimeoutError::Timeout) => {
                     tracing::warn!(?kind, "the remote's copy is still on its way; paste again");
+                    None
                 }
-                answer
-            }
+                // The paste was cancelled, or the Session ended.
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracing::info!(?kind, "paste from the remote stopped");
+                    None
+                }
+            },
         };
         let bytes = match pasted {
             Some(Ok(Pasted::Text(text))) => to_windows_text(&text)
