@@ -5,10 +5,15 @@
 //! The config is `%APPDATA%\VexDesk\config.toml`, in the Linux Viewer's
 //! format (`machines`, `open`, `shown`). ssh passwords are kept here in
 //! memory only, never in the file.
+//!
+//! A connection that drops (or never comes up) is tried again, as in the
+//! Linux Viewer, to bring the Session back:
+//! up to [`RETRY_LIMIT`] times, [`RETRY_DELAY`] apart.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,11 +80,23 @@ impl Config {
     }
 }
 
+/// How many times a dropped connection is tried again before its
+/// tab gives up, as in the Linux Viewer.
+pub const RETRY_LIMIT: u32 = 5;
+/// The wait before each try, as in the Linux Viewer.
+pub const RETRY_DELAY: Duration = Duration::from_millis(1500);
+
 /// Where a Machine's Session stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
     Connecting,
     Connected,
+    /// The connection dropped, with why, and try `attempt` of
+    /// [`RETRY_LIMIT`] runs or waits its turn.
+    Reconnecting {
+        attempt: u32,
+        reason: String,
+    },
     /// The Session ended, with what to tell the user.
     Failed(String),
     /// No Session: stopped by the user, or not started this run.
@@ -87,8 +104,13 @@ pub enum Status {
 }
 
 impl Status {
-    fn running(&self) -> bool {
-        matches!(self, Status::Connecting | Status::Connected)
+    /// The Session runs, or will again by itself: it can be stopped, not
+    /// forgotten.
+    pub fn running(&self) -> bool {
+        matches!(
+            self,
+            Status::Connecting | Status::Connected | Status::Reconnecting { .. }
+        )
     }
 }
 
@@ -103,6 +125,8 @@ pub struct Machines {
     /// The ssh password last typed for each Machine, until its Session is
     /// stopped or the app closes.
     passwords: HashMap<String, String>,
+    /// When each reconnecting Machine is tried again.
+    retry_at: HashMap<String, Instant>,
 }
 
 impl Machines {
@@ -121,6 +145,7 @@ impl Machines {
             tabs,
             shown: None,
             passwords: HashMap::new(),
+            retry_at: HashMap::new(),
         }
     }
 
@@ -205,6 +230,7 @@ impl Machines {
         }
         *status = Status::Stopped;
         self.passwords.remove(machine);
+        self.retry_at.remove(machine);
         if self.config.open.iter().any(|m| m == machine) {
             self.config.open.retain(|m| m != machine);
             self.save();
@@ -267,6 +293,49 @@ impl Machines {
         if changed {
             self.save();
         }
+    }
+
+    /// `machine`'s connection dropped at `now`, for `reason`. It is
+    /// tried again [`RETRY_DELAY`] later (see [`Machines::due`]), until the
+    /// retries are used up: then the tab says so, and a click tries again.
+    /// A Session that was not running is left alone.
+    pub fn dropped(&mut self, machine: &str, reason: String, now: Instant) {
+        let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
+            return;
+        };
+        let attempt = match status {
+            Status::Connecting | Status::Connected => 1,
+            Status::Reconnecting { attempt, .. } => *attempt + 1,
+            Status::Failed(_) | Status::Stopped => return,
+        };
+        if attempt > RETRY_LIMIT {
+            *status = Status::Failed(format!(
+                "{reason}\nDisconnected. Click the tab to try again."
+            ));
+            return;
+        }
+        *status = Status::Reconnecting { attempt, reason };
+        self.retry_at.insert(machine.to_owned(), now + RETRY_DELAY);
+    }
+
+    /// The reconnecting Machines whose wait is over at `now`: connect each
+    /// again.
+    pub fn due(&mut self, now: Instant) -> Vec<String> {
+        let due: Vec<String> = self
+            .retry_at
+            .iter()
+            .filter(|(_, &at)| at <= now)
+            .map(|(machine, _)| machine.clone())
+            .collect();
+        for machine in &due {
+            self.retry_at.remove(machine);
+        }
+        due
+    }
+
+    /// When the next reconnecting Machine is due.
+    pub fn next_retry(&self) -> Option<Instant> {
+        self.retry_at.values().min().copied()
     }
 
     /// Keep the password typed for `machine`'s Session, to answer ssh with
@@ -465,6 +534,90 @@ mod tests {
         // No tab, nothing kept.
         m.set_password("nobody@nowhere", "x".into());
         assert_eq!(m.password("nobody@nowhere"), None);
+    }
+
+    #[test]
+    fn a_dropped_connection_retries_then_gives_up_until_clicked() {
+        let mut m = Machines::load(None);
+        let mut now = Instant::now();
+        m.connect("ana@box");
+        m.set_status("ana@box", Status::Connected);
+        for attempt in 1..=RETRY_LIMIT {
+            m.dropped("ana@box", "gone".into(), now);
+            assert_eq!(
+                m.status("ana@box"),
+                Some(&Status::Reconnecting {
+                    attempt,
+                    reason: "gone".into()
+                })
+            );
+            assert_eq!(m.next_retry(), Some(now + RETRY_DELAY));
+            assert!(m.due(now).is_empty(), "not before the delay");
+            now += RETRY_DELAY;
+            assert_eq!(m.due(now), vec!["ana@box".to_owned()]);
+            assert_eq!(m.next_retry(), None);
+        }
+        // A reconnecting tab is still running: its tab shows it and starts
+        // nothing.
+        assert_eq!(m.connect("ana@box"), None);
+        m.dropped("ana@box", "refused".into(), now);
+        assert_eq!(
+            m.status("ana@box"),
+            Some(&Status::Failed(
+                "refused\nDisconnected. Click the tab to try again.".into()
+            ))
+        );
+        assert_eq!(m.next_retry(), None);
+        // A click tries again, with a fresh count.
+        assert_eq!(m.connect("ana@box"), Some("ana@box".to_owned()));
+        m.dropped("ana@box", "gone".into(), now);
+        assert!(matches!(
+            m.status("ana@box"),
+            Some(Status::Reconnecting { attempt: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_connect_resets_the_retry_count() {
+        let mut m = Machines::load(None);
+        let now = Instant::now();
+        m.connect("ana@box");
+        m.dropped("ana@box", "gone".into(), now);
+        m.dropped("ana@box", "gone".into(), now);
+        m.set_status("ana@box", Status::Connected);
+        m.dropped("ana@box", "gone".into(), now);
+        assert!(matches!(
+            m.status("ana@box"),
+            Some(Status::Reconnecting { attempt: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_stopped_session_does_not_reconnect() {
+        let mut m = Machines::load(None);
+        let now = Instant::now();
+        m.connect("ana@box");
+        m.set_status("ana@box", Status::Connected);
+        m.dropped("ana@box", "gone".into(), now);
+        assert!(m.stop("ana@box"), "a reconnecting Session can be stopped");
+        assert!(m.due(now + RETRY_DELAY).is_empty());
+        m.dropped("ana@box", "gone".into(), now);
+        assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
+        assert_eq!(m.next_retry(), None);
+        m.dropped("nobody@nowhere", "gone".into(), now);
+        assert_eq!(m.next_retry(), None);
+    }
+
+    #[test]
+    fn the_password_is_kept_while_reconnecting() {
+        let mut m = Machines::load(None);
+        m.connect("ana@box");
+        m.set_password("ana@box", "hunter2".into());
+        m.set_status("ana@box", Status::Connected);
+        for _ in 0..=RETRY_LIMIT {
+            m.dropped("ana@box", "gone".into(), Instant::now());
+        }
+        assert_eq!(m.password("ana@box"), Some("hunter2"));
     }
 
     #[test]
