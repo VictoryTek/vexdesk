@@ -219,7 +219,7 @@ fn unescape(line: &str) -> String {
 }
 
 /// 128 random bits in hex, from the OS-seeded keys of std's hasher.
-fn random_hex() -> String {
+pub fn random_hex() -> String {
     use std::hash::BuildHasher;
     let state = std::collections::hash_map::RandomState::new();
     format!("{:016x}{:016x}", state.hash_one(1u8), state.hash_one(2u8))
