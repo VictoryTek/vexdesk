@@ -164,7 +164,10 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     let line = format!("{token}\n{}\n", escape(prompt));
     stream.get_mut().write_all(line.as_bytes()).await?;
     let mut answer = String::new();
-    stream.read_line(&mut answer).await?;
+    // The app hangs up (on Windows, with an error) when it has no answer.
+    if stream.read_line(&mut answer).await.is_err() {
+        return Ok(None);
+    }
     Ok(answer.strip_suffix('\n').map(str::to_owned))
 }
 
