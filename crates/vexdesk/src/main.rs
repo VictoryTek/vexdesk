@@ -504,7 +504,7 @@ impl App {
         self.sync_shown();
     }
 
-    /// Start again the Sessions whose wait is over.
+    /// Connect again the Machines whose wait is over.
     fn retry_due(&mut self) {
         for machine in self.machines.due(Instant::now()) {
             tracing::info!(machine, "reconnecting");

@@ -6,7 +6,8 @@
 //! format (`machines`, `open`, `shown`). ssh passwords are kept here in
 //! memory only, never in the file.
 //!
-//! A Session that ends by itself is tried again, as in the Linux Viewer:
+//! A connection that drops (or never comes up) is tried again, as in the
+//! Linux Viewer, to bring the Session back:
 //! up to [`RETRY_LIMIT`] times, [`RETRY_DELAY`] apart.
 
 use std::collections::{HashMap, HashSet};
@@ -79,7 +80,7 @@ impl Config {
     }
 }
 
-/// How many times a Session that ended by itself is tried again before its
+/// How many times a dropped connection is tried again before its
 /// tab gives up, as in the Linux Viewer.
 pub const RETRY_LIMIT: u32 = 5;
 /// The wait before each try, as in the Linux Viewer.
@@ -90,7 +91,7 @@ pub const RETRY_DELAY: Duration = Duration::from_millis(1500);
 pub enum Status {
     Connecting,
     Connected,
-    /// The Session ended by itself, with why, and try `attempt` of
+    /// The connection dropped, with why, and try `attempt` of
     /// [`RETRY_LIMIT`] runs or waits its turn.
     Reconnecting {
         attempt: u32,
@@ -294,7 +295,7 @@ impl Machines {
         }
     }
 
-    /// `machine`'s Session ended by itself at `now`, for `reason`. It is
+    /// `machine`'s connection dropped at `now`, for `reason`. It is
     /// tried again [`RETRY_DELAY`] later (see [`Machines::due`]), until the
     /// retries are used up: then the tab says so, and a click tries again.
     /// A Session that was not running is left alone.
@@ -317,8 +318,8 @@ impl Machines {
         self.retry_at.insert(machine.to_owned(), now + RETRY_DELAY);
     }
 
-    /// The reconnecting Machines whose wait is over at `now`: start a
-    /// Session for each.
+    /// The reconnecting Machines whose wait is over at `now`: connect each
+    /// again.
     pub fn due(&mut self, now: Instant) -> Vec<String> {
         let due: Vec<String> = self
             .retry_at
@@ -536,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_session_retries_then_gives_up_until_clicked() {
+    fn a_dropped_connection_retries_then_gives_up_until_clicked() {
         let mut m = Machines::load(None);
         let mut now = Instant::now();
         m.connect("ana@box");
