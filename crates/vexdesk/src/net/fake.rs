@@ -137,6 +137,8 @@ pub struct FakeWindow {
     clip_events: UnboundedSender<FromWin>,
     /// Whether the session's Machine is the one on screen.
     shown: watch::Sender<bool>,
+    /// The tab's Cancel for a paste in progress.
+    cancel: UnboundedSender<()>,
     /// What the session asked of the Windows clipboard thread.
     to_win: std::sync::mpsc::Receiver<ToWin>,
     /// The Windows keyboard layout, as the window reads it.
@@ -200,6 +202,13 @@ impl FakeWindow {
             .expect("the session stopped taking clipboard changes");
     }
 
+    /// Press the tab's Cancel on the paste in progress.
+    pub fn cancel_paste(&self) {
+        self.cancel
+            .send(())
+            .expect("the session stopped taking cancels");
+    }
+
     /// Show the session's tab, or another one.
     pub fn set_shown(&self, shown: bool) {
         self.shown.send_replace(shown);
@@ -231,10 +240,12 @@ pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
     let (win, to_win) = WinTx::detached();
     let (layout, layout_rx) = watch::channel(klid.to_owned());
     let (shown, shown_rx) = watch::channel(true);
+    let (cancel, cancel_rx) = unbounded_channel();
     let clip = ClipLink {
         events: clip_events_rx,
         win,
         shown: shown_rx,
+        cancel: cancel_rx,
     };
     let task = tokio::task::spawn_local(async move {
         session(client_rd, client_wr, &ui, input_rx, clip, layout_rx).await
@@ -251,6 +262,7 @@ pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
         input: Some(input_tx),
         clip_events: clip_events_tx,
         shown,
+        cancel,
         to_win,
         layout,
     };
