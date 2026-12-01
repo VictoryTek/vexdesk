@@ -205,6 +205,8 @@ struct RemoteOffer {
     /// up waiting gets the same fetch.
     picture: Rc<OnceCell<Vec<u8>>>,
     spool: Option<Rc<Spool>>,
+    /// The job fetching the files, which a later paste joins.
+    files_job: Option<u32>,
 }
 
 /// Where pasted files are spooled: under the temp directory, which on
@@ -282,7 +284,7 @@ impl Bridge {
     }
 
     /// Run a paste as a job the tab can show and cancel.
-    fn run_job<F, Fut>(&self, label: String, total: Option<u64>, work: F)
+    fn run_job<F, Fut>(&self, label: String, total: Option<u64>, work: F) -> u32
     where
         F: FnOnce(Meter) -> Fut,
         Fut: Future<Output = Result<(), TransferError>> + 'static,
@@ -301,6 +303,7 @@ impl Bridge {
         // The job runs only once this thread yields, so its id is set first.
         me.set(id);
         self.running.borrow_mut().insert(id);
+        id
     }
 
     /// The Machine's tab was shown or left. Shown, it is offered the
@@ -351,6 +354,7 @@ impl Bridge {
                     spooled: Rc::default(),
                     picture: Rc::default(),
                     spool: None,
+                    files_job: None,
                 }));
                 // An application may still be reading the old files.
                 if let Some(spool) = previous.and_then(|p| p.spool) {
@@ -562,6 +566,26 @@ impl Bridge {
                     }
                 });
             }
+            // Windows gives up on a paste after 30 s and the user pastes
+            // again: that paste waits for the fetch already running, so the
+            // tab keeps one bar, and a cancel answers it too.
+            Kind::Files
+                if offer
+                    .files_job
+                    .is_some_and(|id| self.running.borrow().contains(&id)) =>
+            {
+                let spooled = offer.spooled.clone();
+                tokio::task::spawn_local(async move {
+                    // A failed or cancelled fetch is the running job's to
+                    // report; this paste is just let go.
+                    let joined = spooled
+                        .get_or_try_init(|| async { Err(TransferError::Aborted) })
+                        .await;
+                    if let Ok(paths) = joined {
+                        let _ = reply.send(Ok(Pasted::Files(paths.clone())));
+                    }
+                });
+            }
             Kind::Files => {
                 // Checked before the sizes are summed for the progress.
                 if let Err(e) = validate_files(&offer.files) {
@@ -581,7 +605,7 @@ impl Bridge {
                 let spooled = offer.spooled.clone();
                 let spool = offer.spool.clone().expect("just created");
                 let (label, total) = describe_files(&files);
-                self.run_job(label, total, |meter| async move {
+                offer.files_job = Some(self.run_job(label, total, |meter| async move {
                     let fetched = spooled
                         .get_or_try_init(|| fetch_files(&transfers, &files, serial, &spool, &meter))
                         .await;
@@ -595,7 +619,7 @@ impl Bridge {
                             Err(e)
                         }
                     }
-                });
+                }));
             }
         }
     }
