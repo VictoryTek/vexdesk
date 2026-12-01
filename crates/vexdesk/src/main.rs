@@ -31,7 +31,7 @@ mod net;
 mod ssh;
 mod view;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use askpass::Question;
 use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
+use gliff_transport::clipboard::progress::{Progress, State};
 use gliff_transport::SshTarget;
 use grab::Grab;
 use gui::{Action, Body, Gui, Scene};
@@ -264,6 +265,10 @@ struct Session {
     clip: clip::ClipHandle,
     /// Whether its tab is on screen, which the clipboard follows.
     shown: watch::Sender<bool>,
+    /// The tab's Cancel for its pastes in progress.
+    cancel_paste: UnboundedSender<()>,
+    /// Its pastes in progress that last long enough to show, by job id.
+    pastes: BTreeMap<u32, Progress>,
     /// The geometry its newest picture taken was encoded under.
     geometry: Option<Geometry>,
     /// Its video already draws the remote cursor, so the window shows none
@@ -417,10 +422,12 @@ impl App {
         let (clip_events_tx, clip_events_rx) = tokio::sync::mpsc::unbounded_channel();
         let clip = clip::start(clip_events_tx);
         let (shown, shown_rx) = watch::channel(self.on_screen.as_deref() == Some(&*machine));
+        let (cancel_paste, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
         let link = net::ClipLink {
             events: clip_events_rx,
             win: clip.win.clone(),
             shown: shown_rx,
+            cancel: cancel_rx,
         };
         let password = self.machines.password(&machine).map(str::to_owned);
         match net::spawn(
@@ -441,6 +448,8 @@ impl App {
                 worker,
                 clip,
                 shown,
+                cancel_paste,
+                pastes: BTreeMap::new(),
                 geometry: None,
                 headless: false,
                 remote_cursor: None,
@@ -600,6 +609,13 @@ impl App {
         };
         let connecting;
         let shown = self.machines.shown();
+        // Each Session's newest paste that shows, copied out: the tab bar
+        // reads it while the shown Session's question is borrowed.
+        let pastes: Vec<(String, Progress)> = self
+            .sessions
+            .iter()
+            .filter_map(|s| Some((s.machine.clone(), s.pastes.values().next_back()?.clone())))
+            .collect();
         let asking = shown.and_then(|m| {
             let session = self.sessions.iter_mut().find(|s| s.machine == m)?;
             session.asking.as_mut()
@@ -632,7 +648,14 @@ impl App {
             },
         };
         let scene = Scene {
-            tabs: self.machines.tabs().collect(),
+            tabs: self
+                .machines
+                .tabs()
+                .map(|(machine, status)| {
+                    let paste = pastes.iter().find(|(m, _)| m == machine).map(|(_, p)| p);
+                    (machine, status, paste)
+                })
+                .collect(),
             shown,
             body,
         };
@@ -646,6 +669,11 @@ impl App {
             Some(Action::Stop(machine)) => self.stop(&machine),
             Some(Action::Forget(machine)) => self.forget(&machine),
             Some(Action::Answer) => self.answer(),
+            Some(Action::CancelPaste(machine)) => {
+                if let Some(s) = self.sessions.iter().find(|s| s.machine == machine) {
+                    let _ = s.cancel_paste.send(());
+                }
+            }
             None => {}
         }
     }
@@ -891,6 +919,20 @@ impl ApplicationHandler<AppEvent> for App {
             UiEvent::Ask(question) => {
                 if let Some(session) = self.session_mut(id) {
                     session.asking = Some((question, String::new()));
+                }
+                self.redraw_soon();
+            }
+            UiEvent::Transfer { id: job, progress } => {
+                let Some(session) = self.session_mut(id) else {
+                    return;
+                };
+                if let State::Failed(e) = &progress.state {
+                    tracing::warn!(error = %e, "paste from the remote failed");
+                }
+                if progress.is_final() {
+                    session.pastes.remove(&job);
+                } else {
+                    session.pastes.insert(job, progress);
                 }
                 self.redraw_soon();
             }

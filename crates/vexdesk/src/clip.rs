@@ -21,6 +21,8 @@
 mod formats;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::future::Future;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -32,13 +34,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use gliff_proto::clipboard::{forwardable_mimes, is_text_mime, MAX_ITEM, TEXT_MIME, WINDOW};
+use gliff_proto::clipboard::{
+    forwardable_mimes, is_text_mime, validate_files, MAX_ITEM, TEXT_MIME, WINDOW,
+};
 use gliff_proto::{ClipboardFile, ClipboardItem, ClipboardMsg};
 use gliff_transport::clipboard::files::{
     fetch_files, list_files, open_source, retire, LocalFiles, Spool,
 };
-use gliff_transport::clipboard::progress::Meter;
-use gliff_transport::clipboard::{Event, ReadSource, Transfers};
+use gliff_transport::clipboard::progress::{describe_files, describe_mime, Jobs, Meter, Progress};
+use gliff_transport::clipboard::{Event, ReadSource, TransferError, Transfers};
 use tokio::sync::{mpsc, oneshot, OnceCell};
 
 /// How long the Windows side waits for the local text or picture to be read.
@@ -205,7 +209,7 @@ struct RemoteOffer {
 
 /// Where pasted files are spooled: under the temp directory, which on
 /// Windows is the user's own.
-fn spool_base() -> PathBuf {
+pub fn spool_base() -> PathBuf {
     std::env::temp_dir().join("vexdesk").join("clipboard")
 }
 
@@ -231,10 +235,21 @@ pub struct Bridge {
     /// The Machine is on screen. Only then is the local clipboard offered,
     /// as the Linux Viewer does.
     shown: Cell<bool>,
+    /// Pastes in progress, reported to the Machine's tab.
+    jobs: Jobs,
+    /// The jobs started and not yet ended, which Cancel stops: all of them,
+    /// as the tab shows one bar. `Jobs` keeps no list a caller can read.
+    running: Rc<RefCell<HashSet<u32>>>,
 }
 
 impl Bridge {
-    pub fn new(transfers: Transfers, win: WinTx, shown: bool) -> Rc<Self> {
+    /// `report` sees each paste that lasts long enough to show, as it goes.
+    pub fn new(
+        transfers: Transfers,
+        win: WinTx,
+        shown: bool,
+        report: impl Fn(u32, Progress) + 'static,
+    ) -> Rc<Self> {
         Rc::new(Self {
             transfers,
             win,
@@ -245,7 +260,47 @@ impl Bridge {
             last_serial: Cell::new(0),
             remote: RefCell::new(None),
             shown: Cell::new(shown),
+            jobs: Jobs::new(report),
+            running: Rc::default(),
         })
+    }
+
+    /// Stop every paste in progress: each fetch is aborted, which tells the
+    /// remote, and files half spooled for the offer are removed.
+    pub fn cancel_pastes(&self) {
+        let ids: Vec<u32> = self.running.borrow_mut().drain().collect();
+        for id in ids {
+            self.jobs.cancel(id);
+        }
+        // The aborted fetches drop their hold on the spool; with the offer's
+        // gone too, it is deleted. Files already handed over stay.
+        if let Some(offer) = self.remote.borrow_mut().as_mut() {
+            if !offer.spooled.initialized() {
+                offer.spool = None;
+            }
+        }
+    }
+
+    /// Run a paste as a job the tab can show and cancel.
+    fn run_job<F, Fut>(&self, label: String, total: Option<u64>, work: F)
+    where
+        F: FnOnce(Meter) -> Fut,
+        Fut: Future<Output = Result<(), TransferError>> + 'static,
+    {
+        let running = self.running.clone();
+        let me = Rc::new(Cell::new(0));
+        let this = me.clone();
+        let id = self.jobs.run(label, total, |meter| {
+            let fut = work(meter);
+            async move {
+                let r = fut.await;
+                running.borrow_mut().remove(&this.get());
+                r
+            }
+        });
+        // The job runs only once this thread yields, so its id is set first.
+        me.set(id);
+        self.running.borrow_mut().insert(id);
     }
 
     /// The Machine's tab was shown or left. Shown, it is offered the
@@ -473,19 +528,46 @@ impl Bridge {
         };
         let transfers = self.transfers.clone();
         match kind {
-            Kind::Text => {}
+            Kind::Text => {
+                self.run_job(describe_mime(TEXT_MIME), None, |meter| async move {
+                    let (result, outcome) =
+                        match fetch_bytes(&transfers, TEXT_MIME, serial, &meter).await {
+                            Ok(bytes) => (
+                                String::from_utf8(bytes)
+                                    .map(Pasted::Text)
+                                    .map_err(|_| "the text is not UTF-8".to_string()),
+                                Ok(()),
+                            ),
+                            Err(e) => (Err(e.to_string()), Err(e)),
+                        };
+                    let _ = reply.send(result);
+                    outcome
+                });
+            }
             Kind::Image => {
                 let picture = offer.picture.clone();
-                tokio::task::spawn_local(async move {
-                    let result = picture
-                        .get_or_try_init(|| fetch_bytes(&transfers, PNG_MIME, serial))
-                        .await
-                        .map(|png| Pasted::Image(png.clone()));
-                    let _ = reply.send(result);
+                self.run_job(describe_mime(PNG_MIME), None, |meter| async move {
+                    let fetched = picture
+                        .get_or_try_init(|| fetch_bytes(&transfers, PNG_MIME, serial, &meter))
+                        .await;
+                    match fetched {
+                        Ok(png) => {
+                            let _ = reply.send(Ok(Pasted::Image(png.clone())));
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e.to_string()));
+                            Err(e)
+                        }
+                    }
                 });
-                return;
             }
             Kind::Files => {
+                // Checked before the sizes are summed for the progress.
+                if let Err(e) = validate_files(&offer.files) {
+                    let _ = reply.send(Err(e.to_string()));
+                    return;
+                }
                 if offer.spool.is_none() {
                     match Spool::create_in(&spool_base()) {
                         Ok(s) => offer.spool = Some(Rc::new(s)),
@@ -498,32 +580,34 @@ impl Bridge {
                 let files = offer.files.clone();
                 let spooled = offer.spooled.clone();
                 let spool = offer.spool.clone().expect("just created");
-                tokio::task::spawn_local(async move {
-                    let meter = Meter::default();
-                    let result = spooled
+                let (label, total) = describe_files(&files);
+                self.run_job(label, total, |meter| async move {
+                    let fetched = spooled
                         .get_or_try_init(|| fetch_files(&transfers, &files, serial, &spool, &meter))
-                        .await
-                        .map(|paths| Pasted::Files(paths.clone()))
-                        .map_err(|e| e.to_string());
-                    let _ = reply.send(result);
+                        .await;
+                    match fetched {
+                        Ok(paths) => {
+                            let _ = reply.send(Ok(Pasted::Files(paths.clone())));
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e.to_string()));
+                            Err(e)
+                        }
+                    }
                 });
-                return;
             }
         }
-        tokio::task::spawn_local(async move {
-            let result = fetch_bytes(&transfers, TEXT_MIME, serial)
-                .await
-                .and_then(|bytes| {
-                    String::from_utf8(bytes).map_err(|_| "the text is not UTF-8".to_string())
-                })
-                .map(Pasted::Text);
-            let _ = reply.send(result);
-        });
     }
 }
 
 /// Fetch one item of the remote's offer into memory.
-async fn fetch_bytes(transfers: &Transfers, mime: &str, serial: u32) -> Result<Vec<u8>, String> {
+async fn fetch_bytes(
+    transfers: &Transfers,
+    mime: &str,
+    serial: u32,
+    meter: &Meter,
+) -> Result<Vec<u8>, TransferError> {
     let (sink, mut chunks) = mpsc::channel::<Bytes>(WINDOW as usize + 2);
     let collect = async {
         let mut all = Vec::new();
@@ -535,11 +619,11 @@ async fn fetch_bytes(transfers: &Transfers, mime: &str, serial: u32) -> Result<V
     let fetch = transfers.fetch(
         ClipboardItem::Mime(mime.to_string()),
         serial,
-        sink,
+        meter.wrap(sink),
         Some(MAX_ITEM),
     );
     let (fetched, bytes) = tokio::join!(fetch, collect);
-    fetched.map(|_| bytes).map_err(|e| e.to_string())
+    fetched.map(|_| bytes)
 }
 
 // The wire carries "\n" line ends and UTF-8; Windows text is "\r\n" UTF-16
@@ -1090,7 +1174,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, _out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
             bridge.on_win(copied(true));
             assert_eq!(bridge.local_serial.get(), Some(1));
             bridge.on_peer(
@@ -1119,7 +1203,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, _out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
             bridge.on_peer(
                 ClipboardMsg::Offer {
                     serial: 3,
@@ -1145,7 +1229,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, mut out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
             bridge.on_win(copied(true));
             let (m, _) = out_rx.recv().await.unwrap();
             match m {
@@ -1180,7 +1264,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, mut out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
             bridge.on_win(copied(true));
             let _offer = out_rx.recv().await.unwrap();
             // Stale serial.
@@ -1215,7 +1299,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, mut out_rx) = outbound_channel();
             let (win, from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
             bridge.on_win(copied(true));
             let _offer = out_rx.recv().await.unwrap();
             bridge.on_peer(
@@ -1254,7 +1338,7 @@ mod tests {
             let (out, mut out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
             let transfers = Transfers::new(out, Side::Client);
-            let bridge = Bridge::new(transfers.clone(), win, true);
+            let bridge = Bridge::new(transfers.clone(), win, true, |_, _| {});
             bridge.on_peer(
                 ClipboardMsg::Offer {
                     serial: 5,
@@ -1303,7 +1387,7 @@ mod tests {
         LocalSet::new().block_on(&rt, async {
             let (out, _out_rx) = outbound_channel();
             let (win, _from_bridge) = WinTx::detached();
-            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true);
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
             let (reply, answer) = channel();
             bridge.on_win(FromWin::Paste {
                 serial: 1,

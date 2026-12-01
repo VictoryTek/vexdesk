@@ -11,6 +11,7 @@ use egui::{Color32, Pos2, Rect, ViewportId};
 use egui_wgpu::winit::Painter;
 use egui_wgpu::{RendererOptions, SurfaceConfig, WgpuConfiguration, WgpuSetup};
 use gliff_sw::BgraFrame;
+use gliff_transport::clipboard::progress::{describe, Progress};
 use winit::event::WindowEvent;
 use winit::window::Window;
 
@@ -22,7 +23,8 @@ pub const TAB_BAR: f32 = 32.0;
 
 /// What the window shows: a tab bar, when there are tabs, over the body.
 pub struct Scene<'a> {
-    pub tabs: Vec<(&'a str, &'a Status)>,
+    /// Each tab's Machine, its state, and the paste it shows, if any.
+    pub tabs: Vec<(&'a str, &'a Status, Option<&'a Progress>)>,
     /// The tab on screen, or `None` for the start screen.
     pub shown: Option<&'a str>,
     pub body: Body<'a>,
@@ -56,6 +58,8 @@ pub enum Action {
     Forget(String),
     /// Send what is typed to the shown tab's ssh.
     Answer,
+    /// Stop this Machine's pastes in progress.
+    CancelPaste(String),
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -295,7 +299,7 @@ fn tab_bar(
     // More tabs than fit scroll sideways, with the wheel or by dragging.
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
-            for &(machine, status) in &scene.tabs {
+            for &(machine, status, paste) in &scene.tabs {
                 // Words, not symbols: egui's built-in fonts lack most of them.
                 let (label, hint) = match status {
                     Status::Connecting => (format!("{machine} …"), "Connecting"),
@@ -311,6 +315,9 @@ fn tab_bar(
                     let tab = ui.selectable_label(selected, label).on_hover_text(hint);
                     if tab.clicked() {
                         *action = Some(Action::Connect(machine.to_owned()));
+                    }
+                    if let Some(p) = paste {
+                        paste_progress(ui, machine, p, action);
                     }
                     if hovered.as_deref() == Some(machine) {
                         let running = status.running();
@@ -340,6 +347,24 @@ fn tab_bar(
     if *hovered != now_hovered {
         *hovered = now_hovered;
         ui.ctx().request_repaint();
+    }
+}
+
+/// A paste that takes a while: a bar, and Cancel to stop it.
+fn paste_progress(ui: &mut egui::Ui, machine: &str, p: &Progress, action: &mut Option<Action>) {
+    let hint = format!("Pasting {}: {}", p.label, describe(p));
+    let bar = match p.percent() {
+        Some(percent) => egui::ProgressBar::new(percent as f32 / 100.0).show_percentage(),
+        // No total: the bar moves to show the paste is alive.
+        None => egui::ProgressBar::new(0.0).animate(true),
+    };
+    ui.add(bar.desired_width(80.0)).on_hover_text(hint);
+    if ui
+        .small_button("Cancel")
+        .on_hover_text("Stop the paste")
+        .clicked()
+    {
+        *action = Some(Action::CancelPaste(machine.to_owned()));
     }
 }
 
