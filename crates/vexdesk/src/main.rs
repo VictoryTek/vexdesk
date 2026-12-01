@@ -10,13 +10,14 @@
 //! only the shown one gets the keys, the pointer and the local clipboard.
 //!
 //! The app has no console: logs go to a file (see `log.rs`) and errors show
-//! in the tab. ssh runs with no console either, so until the password
-//! prompt moves into the app it logs in with a key or an agent only (see
-//! `ssh.rs`). Video is H.264 decoded on the CPU.
+//! in the tab. ssh runs with no console either, and asks for passwords in
+//! the tab: ssh runs this same program as its `SSH_ASKPASS` helper (see
+//! `askpass.rs`). Video is H.264 decoded on the CPU.
 
 // No console window. Tests keep theirs, for their output.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod askpass;
 mod clip;
 mod cursor;
 mod grab;
@@ -36,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use askpass::Question;
 use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
 use gliff_transport::SshTarget;
@@ -81,6 +83,12 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // Started by ssh to ask for a password: no window, no log (opening it
+    // would empty the app's).
+    if let Some(endpoint) = std::env::var_os(askpass::ENDPOINT_VAR) {
+        let prompt = std::env::args_os().nth(1).unwrap_or_default();
+        return askpass::helper(endpoint, &prompt.to_string_lossy());
+    }
     match run() {
         Ok(code) => code,
         Err(e) => {
@@ -201,6 +209,8 @@ fn run() -> anyhow::Result<ExitCode> {
     app.grab.set_input(None);
     for session in &mut app.sessions {
         drop(session.input.take());
+        // A password prompt still open gets no answer, so ssh gives up.
+        session.asking = None;
     }
     for session in std::mem::take(&mut app.sessions) {
         let _ = session.worker.join();
@@ -266,6 +276,8 @@ struct Session {
     /// A line from the Session for the user (an unknown keyboard layout).
     notice: Option<String>,
     last_resize: Option<(u32, u32, u32)>,
+    /// ssh's question waiting in the tab, and what is typed so far.
+    asking: Option<(Question, String)>,
 }
 
 /// What the pointer looks like over the picture.
@@ -410,7 +422,15 @@ impl App {
             win: clip.win.clone(),
             shown: shown_rx,
         };
-        match net::spawn(target, ui, input_rx, link, self.layout.subscribe()) {
+        let password = self.machines.password(&machine).map(str::to_owned);
+        match net::spawn(
+            target,
+            password,
+            ui,
+            input_rx,
+            link,
+            self.layout.subscribe(),
+        ) {
             Ok(worker) => self.sessions.push(Session {
                 id,
                 machine,
@@ -427,6 +447,7 @@ impl App {
                 connected: false,
                 notice: None,
                 last_resize: None,
+                asking: None,
             }),
             Err(e) => {
                 clip.shutdown();
@@ -568,8 +589,20 @@ impl App {
         };
         let connecting;
         let shown = self.machines.shown();
+        let asking = shown.and_then(|m| {
+            let session = self.sessions.iter_mut().find(|s| s.machine == m)?;
+            session.asking.as_mut()
+        });
         let body = match (&self.usage, shown.and_then(|m| self.machines.status(m))) {
             (Some(usage), _) => Body::Message(usage),
+            (None, Some(Status::Connecting)) if asking.is_some() => {
+                let (question, typed) = asking.expect("asking");
+                Body::Password {
+                    prompt: &question.prompt,
+                    retry: question.retry,
+                    typed,
+                }
+            }
             (None, None) => Body::Start,
             (None, Some(Status::Failed(message))) => Body::Message(message),
             (None, Some(Status::Stopped)) => {
@@ -597,8 +630,27 @@ impl App {
             }
             Some(Action::Stop(machine)) => self.stop(&machine),
             Some(Action::Forget(machine)) => self.forget(&machine),
+            Some(Action::Answer) => self.answer(),
             None => {}
         }
+    }
+
+    /// Send what was typed in the shown tab to ssh, and keep it for the
+    /// Session's next connect.
+    fn answer(&mut self) {
+        let Some(machine) = self.machines.shown().map(str::to_owned) else {
+            return;
+        };
+        let Some(session) = self.sessions.iter_mut().find(|s| s.machine == machine) else {
+            return;
+        };
+        let Some((question, typed)) = session.asking.take() else {
+            return;
+        };
+        if question.answer.send(typed.clone()).is_ok() {
+            self.machines.set_password(&machine, typed);
+        }
+        self.redraw_soon();
     }
 
     /// Keep Session `id`'s cursor shape. One that cannot be shown gives the
@@ -821,6 +873,12 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 self.update_title();
             }
+            UiEvent::Ask(question) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.asking = Some((question, String::new()));
+                }
+                self.redraw_soon();
+            }
             UiEvent::Closed(reason) => self.ended(id, reason),
         }
     }
@@ -905,6 +963,11 @@ impl ApplicationHandler<AppEvent> for App {
                 is_synthetic,
                 ..
             } => {
+                // Before the Session is up, keys are typed in the tab (a
+                // password), not sent or logged.
+                if !self.shown_session().is_some_and(|s| s.connected) {
+                    return;
+                }
                 // Presses winit invents when focus returns are not the
                 // user's; a held key repeats on the remote by itself.
                 tracing::debug!(

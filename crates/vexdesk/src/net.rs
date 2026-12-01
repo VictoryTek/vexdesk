@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
 
+use crate::askpass::{self, Question};
 use crate::clip::{Bridge, FromWin, WinTx};
 use crate::cursor::{payload_fits, CursorShape};
 use crate::layout;
@@ -72,6 +73,8 @@ pub enum UiEvent {
     },
     /// A line for the tab, or `None` to clear it.
     Notice(Option<String>),
+    /// ssh asks for a password (or a passphrase, or a yes).
+    Ask(Question),
     /// The worker ended, with the reason if it failed.
     Closed(Option<String>),
 }
@@ -171,9 +174,11 @@ pub struct ClipLink {
 }
 
 /// Run the worker on its own thread. It ends when the connection does, or
-/// when `input` is closed.
+/// when `input` is closed. `password`, kept from an earlier connect, answers
+/// ssh's first question.
 pub fn spawn(
     target: SshTarget,
+    password: Option<String>,
     ui: Ui,
     input: UnboundedReceiver<ClientMsg>,
     clip: ClipLink,
@@ -195,7 +200,13 @@ pub fn spawn(
             // The clipboard engine runs its tasks on this thread.
             let local = tokio::task::LocalSet::new();
             let result = rt.block_on(local.run_until(async {
-                let ssh = ssh::spawn(&target).context("cannot run ssh")?;
+                let askpass = askpass::Server::bind().context("cannot listen for ssh's prompts")?;
+                let ssh = ssh::spawn(&target, askpass.askpass()).context("cannot run ssh")?;
+                // Answers ssh until the worker ends, which drops the task.
+                let asker = ui.clone();
+                tokio::task::spawn_local(
+                    askpass.serve(password, move |q| asker.send(UiEvent::Ask(q))),
+                );
                 // `ssh.child` stays alive until the session ends; dropping it
                 // kills ssh.
                 let _child = ssh.child;

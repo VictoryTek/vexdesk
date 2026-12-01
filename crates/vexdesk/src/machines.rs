@@ -3,9 +3,10 @@
 //! window draws it and the workers report to it.
 //!
 //! The config is `%APPDATA%\VexDesk\config.toml`, in the Linux Viewer's
-//! format (`machines`, `open`, `shown`).
+//! format (`machines`, `open`, `shown`). ssh passwords are kept here in
+//! memory only, never in the file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -99,6 +100,9 @@ pub struct Machines {
     tabs: Vec<(String, Status)>,
     /// The tab on screen, or `None` for the start screen.
     shown: Option<String>,
+    /// The ssh password last typed for each Machine, until its Session is
+    /// stopped or the app closes.
+    passwords: HashMap<String, String>,
 }
 
 impl Machines {
@@ -116,6 +120,7 @@ impl Machines {
             config,
             tabs,
             shown: None,
+            passwords: HashMap::new(),
         }
     }
 
@@ -199,6 +204,7 @@ impl Machines {
             return false;
         }
         *status = Status::Stopped;
+        self.passwords.remove(machine);
         if self.config.open.iter().any(|m| m == machine) {
             self.config.open.retain(|m| m != machine);
             self.save();
@@ -218,6 +224,7 @@ impl Machines {
             return false;
         }
         self.tabs.remove(at);
+        self.passwords.remove(machine);
         self.config.machines.retain(|m| m != machine);
         self.config.open.retain(|m| m != machine);
         if self.config.shown.as_deref() == Some(machine) {
@@ -260,6 +267,18 @@ impl Machines {
         if changed {
             self.save();
         }
+    }
+
+    /// Keep the password typed for `machine`'s Session, to answer ssh with
+    /// when it connects again.
+    pub fn set_password(&mut self, machine: &str, password: String) {
+        if self.status(machine).is_some() {
+            self.passwords.insert(machine.to_owned(), password);
+        }
+    }
+
+    pub fn password(&self, machine: &str) -> Option<&str> {
+        self.passwords.get(machine).map(String::as_str)
     }
 
     fn save(&self) {
@@ -425,6 +444,27 @@ mod tests {
         assert!(!m.stop("nobody@nowhere"));
         // Its tab starts it again.
         assert_eq!(m.connect("ana@box"), Some("ana@box".to_owned()));
+    }
+
+    #[test]
+    fn a_password_is_kept_for_the_session_and_cleared_on_stop() {
+        let file = TempConfig::new("password");
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        assert_eq!(m.password("ana@box"), None);
+        m.set_password("ana@box", "hunter2".into());
+        m.set_status("ana@box", Status::Connected);
+        assert_eq!(m.password("ana@box"), Some("hunter2"));
+        // A Session that ends by itself keeps it, for its next connect.
+        m.set_status("ana@box", Status::Failed("gone".into()));
+        assert_eq!(m.password("ana@box"), Some("hunter2"));
+        assert!(!file.text().contains("hunter2"));
+        m.connect("ana@box");
+        assert!(m.stop("ana@box"));
+        assert_eq!(m.password("ana@box"), None);
+        // No tab, nothing kept.
+        m.set_password("nobody@nowhere", "x".into());
+        assert_eq!(m.password("nobody@nowhere"), None);
     }
 
     #[test]

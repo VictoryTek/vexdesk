@@ -1,22 +1,28 @@
 //! Start ssh for the session with no console window, and keep its stderr.
 //!
 //! The command is upstream's (`gliff_transport::ssh`, which stays as it is;
-//! ADR 0002) with two changes. ssh starts with `CREATE_NO_WINDOW`, and with
-//! `BatchMode=yes`: ssh still gets a console, just an invisible one, and a
-//! password prompt there would wait forever. So until the prompt moves into
-//! the app (#9, whose `SSH_ASKPASS` helper must drop `BatchMode`) the
-//! session needs a key or an agent, and without one ssh fails at once and
-//! says why.
+//! ADR 0002) with two changes. ssh starts with `CREATE_NO_WINDOW`: it still
+//! gets a console, just an invisible one, so it must never prompt there.
+//! It asks for passwords through `vexdesk` itself instead, as its
+//! `SSH_ASKPASS` helper (`SSH_ASKPASS_REQUIRE=force`; see `askpass.rs`),
+//! which brings the question into the Machine's tab.
 //!
 //! stderr carries ssh's own errors and gliff-server's log. Both go to the log
 //! file, and the last lines explain a failed connection in the window.
+//! stderr is a file, not a pipe: Windows' ssh (OpenSSH_for_Windows 9.5)
+//! that has written to a stderr pipe hangs before it starts its askpass
+//! helper. The file is deleted as soon as ssh has it open, and read as it
+//! grows.
 
 use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gliff_transport::SshTarget;
+
+use crate::askpass::{self, Askpass};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
@@ -25,6 +31,8 @@ use tokio::task::JoinHandle;
 const TAIL: usize = 3;
 /// How long a failed session waits for ssh's last words.
 const LAST_WORDS: Duration = Duration::from_secs(2);
+/// How often the stderr file is read for new lines.
+const FOLLOW: Duration = Duration::from_millis(100);
 
 /// The running ssh: the session's stdio, and its stderr being read.
 pub struct Ssh {
@@ -39,46 +47,78 @@ pub struct Ssh {
 pub struct Stderr {
     tail: Arc<Mutex<Tail>>,
     reader: JoinHandle<()>,
+    /// Tells the reader the session is over: it reads what is left, then ends.
+    ended: Arc<AtomicBool>,
 }
 
 impl Stderr {
     /// `reason`, followed by the last lines ssh wrote before it ended.
     pub async fn explain(self, reason: String) -> String {
+        self.ended.store(true, Ordering::Release);
         let _ = tokio::time::timeout(LAST_WORDS, self.reader).await;
         let tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
         tail.explain(&reason)
     }
 }
 
-/// Spawn ssh with `gliff-server --stdio` on the other end.
-pub fn spawn(target: &SshTarget) -> std::io::Result<Ssh> {
-    let mut cmd = command(target, host_key_checking_is_default(target));
+/// Spawn ssh with `gliff-server --stdio` on the other end, asking for
+/// passwords through `askpass`.
+pub fn spawn(target: &SshTarget, askpass: &Askpass) -> std::io::Result<Ssh> {
+    let path = std::env::temp_dir().join(format!("vexdesk-ssh-{}.log", askpass::random_hex()));
+    let writer = std::fs::File::create(&path)?;
+    let opened = std::fs::File::open(&path);
+    let mut cmd = command(target, host_key_checking_is_default(target), askpass);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(writer)
         .kill_on_drop(true);
     no_window(cmd.as_std_mut());
-    let mut child = cmd.spawn()?;
+    let spawned = opened.and_then(|stderr| Ok((cmd.spawn()?, stderr)));
+    // The open handles keep it; nothing stays on disk.
+    let _ = std::fs::remove_file(&path);
+    let (mut child, stderr) = spawned?;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
     let tail = Arc::new(Mutex::new(Tail::default()));
-    let reader = tokio::spawn(read(stderr, tail.clone()));
+    let ended = Arc::new(AtomicBool::new(false));
+    let reader = tokio::spawn(read(
+        tokio::fs::File::from_std(stderr),
+        tail.clone(),
+        ended.clone(),
+    ));
     Ok(Ssh {
         child,
         stdin,
         stdout,
-        stderr: Stderr { tail, reader },
+        stderr: Stderr {
+            tail,
+            reader,
+            ended,
+        },
     })
 }
 
-/// Log each line of `stderr` and keep the last ones, until it ends.
-/// Lines are bytes decoded leniently: on Windows some of ssh's errors come in
-/// the console's code page, not UTF-8.
-async fn read(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>) {
+/// Log each line of `stderr` and keep the last ones, following the file as
+/// it grows until `ended`, and then to its end. Lines are bytes decoded
+/// leniently: on Windows some of ssh's errors come in the console's code
+/// page, not UTF-8.
+async fn read(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>, ended: Arc<AtomicBool>) {
     let mut stderr = BufReader::new(stderr);
     let mut buf = Vec::new();
-    while matches!(stderr.read_until(b'\n', &mut buf).await, Ok(n) if n > 0) {
+    loop {
+        // Before the read, so what was written before the end is still read.
+        let last = ended.load(Ordering::Acquire);
+        match stderr.read_until(b'\n', &mut buf).await {
+            Ok(n) if n > 0 && buf.ends_with(b"\n") => {}
+            // Half a line so far: the rest may follow.
+            Ok(n) if n > 0 => continue,
+            _ if !last => {
+                tokio::time::sleep(FOLLOW).await;
+                continue;
+            }
+            _ if buf.is_empty() => return,
+            _ => {}
+        }
         let line = strip_ansi(String::from_utf8_lossy(&buf).trim_end());
         tracing::info!(target: "vexdesk::ssh", "{line}");
         tail.lock().unwrap_or_else(|e| e.into_inner()).push(&line);
@@ -86,19 +126,16 @@ async fn read(stderr: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>) {
     }
 }
 
-/// Upstream's ssh command, plus `BatchMode=yes` after the user's own
-/// options, so an `--ssh-arg=-oBatchMode=no` still wins (ssh keeps the first
-/// value it sees).
-fn command(target: &SshTarget, accept_new_host: bool) -> Command {
+/// Upstream's ssh command, with the app as its password prompt.
+fn command(target: &SshTarget, accept_new_host: bool, askpass: &Askpass) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
         .arg("-o")
         .arg("Compression=no")
         .arg("-o")
         .arg("IPQoS=lowdelay")
-        .args(&target.ssh_args)
-        .arg("-o")
-        .arg("BatchMode=yes");
+        .args(&target.ssh_args);
+    askpass.set_env(cmd.as_std_mut());
     // No one to answer the host-key prompt: trust a host on first connect,
     // as typing "yes" would. A changed key still fails.
     if accept_new_host {
@@ -201,21 +238,38 @@ mod tests {
             .collect()
     }
 
+    fn env(cmd: &Command) -> Vec<(String, String)> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect()
+    }
+
     #[test]
-    fn ssh_never_prompts_but_the_users_options_come_first() {
-        let mut target = SshTarget::new("ana@machine");
-        target.ssh_args = vec!["-oBatchMode=no".into()];
-        let args = args(&command(&target, false));
-        let user = args.iter().position(|a| a == "-oBatchMode=no").unwrap();
-        let batch = args.iter().position(|a| a == "BatchMode=yes").unwrap();
-        assert_eq!(args[batch - 1], "-o");
-        assert!(user < batch);
+    fn ssh_asks_for_passwords_through_the_app() {
+        let target = SshTarget::new("ana@machine");
+        let askpass = Askpass {
+            program: "C:/vexdesk.exe".into(),
+            endpoint: "pipe-1".into(),
+            token: "secret".into(),
+        };
+        let cmd = command(&target, false, &askpass);
+        let env = env(&cmd);
+        for pair in [
+            ("SSH_ASKPASS", "C:/vexdesk.exe"),
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("VEXDESK_ASKPASS", "pipe-1"),
+            ("VEXDESK_ASKPASS_TOKEN", "secret"),
+        ] {
+            assert!(env.contains(&(pair.0.into(), pair.1.into())), "{pair:?}");
+        }
+        assert!(!args(&cmd).iter().any(|a| a.contains("BatchMode")));
     }
 
     #[test]
     fn the_host_cannot_supply_ssh_options() {
         let target = SshTarget::new("-oProxyCommand=touch /tmp/unwanted");
-        let args = args(&command(&target, true));
+        let args = args(&command(&target, true, &Askpass::default()));
         let host = args.iter().position(|a| *a == target.host).unwrap();
         assert_eq!(args[host - 1], "--");
         assert_eq!(args[host + 1..], ["gliff-server", "--stdio"]);
@@ -224,8 +278,9 @@ mod tests {
     #[test]
     fn a_new_host_key_is_accepted_only_when_asked() {
         let target = SshTarget::new("ana@machine");
-        assert!(args(&command(&target, true)).contains(&"StrictHostKeyChecking=accept-new".into()));
-        assert!(!args(&command(&target, false))
+        assert!(args(&command(&target, true, &Askpass::default()))
+            .contains(&"StrictHostKeyChecking=accept-new".into()));
+        assert!(!args(&command(&target, false, &Askpass::default()))
             .iter()
             .any(|a| a.starts_with("StrictHostKeyChecking")));
     }
@@ -253,10 +308,32 @@ mod tests {
     async fn text_that_is_not_utf8_does_not_stop_the_reading() {
         let tail = Arc::new(Mutex::new(Tail::default()));
         let stderr: &[u8] = b"first\r\nbad \xff\xfe line\nlast words\n";
-        read(stderr, tail.clone()).await;
+        read(stderr, tail.clone(), Arc::new(AtomicBool::new(true))).await;
         assert_eq!(
             tail.lock().unwrap().explain("closed"),
             "closed\nfirst\nbad \u{fffd}\u{fffd} line\nlast words"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_file_is_followed_as_ssh_writes_until_the_session_ends() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("vexdesk-follow-{}", askpass::random_hex()));
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let ended = Arc::new(AtomicBool::new(false));
+        let reader = tokio::spawn(read(file, tail.clone(), ended.clone()));
+        writer.write_all(b"one\nhalf").unwrap();
+        tokio::time::sleep(FOLLOW * 3).await;
+        assert!(!reader.is_finished(), "ssh may write more");
+        writer.write_all(b" a line\nlast words").unwrap();
+        ended.store(true, Ordering::Release);
+        reader.await.unwrap();
+        assert_eq!(
+            tail.lock().unwrap().explain("closed"),
+            "closed\none\nhalf a line\nlast words"
         );
     }
 

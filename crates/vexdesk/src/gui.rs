@@ -36,6 +36,13 @@ pub enum Body<'a> {
     Picture(Fit),
     /// A line for the user: connecting, or why the connection failed.
     Message(&'a str),
+    /// ssh's question (a password), with what is typed so far.
+    Password {
+        prompt: &'a str,
+        /// The last answer was wrong.
+        retry: bool,
+        typed: &'a mut String,
+    },
 }
 
 /// What the user asked for in this frame.
@@ -47,6 +54,8 @@ pub enum Action {
     Stop(String),
     /// Remove this Machine's tab, which is not running.
     Forget(String),
+    /// Send what is typed to the shown tab's ssh.
+    Answer,
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -201,7 +210,7 @@ impl Gui {
     /// Draw `scene`, and say what the user clicked or typed. egui's
     /// platform output (cursor, clipboard, IME) is not applied: the cursor is
     /// the remote's and the clipboard is `clip.rs`'s.
-    pub fn paint(&mut self, window: &Arc<Window>, scene: Scene) -> Option<Action> {
+    pub fn paint(&mut self, window: &Arc<Window>, mut scene: Scene) -> Option<Action> {
         let input = self.state.take_egui_input(window);
         let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
@@ -213,7 +222,7 @@ impl Gui {
                     .exact_size(TAB_BAR)
                     .show(ui, |ui| tab_bar(ui, &scene, hovered, &mut action));
             }
-            match &scene.body {
+            match &mut scene.body {
                 Body::Picture(fit) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
                     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -232,6 +241,15 @@ impl Gui {
                 Body::Message(text) => {
                     egui::CentralPanel::default().show(ui, |ui| {
                         ui.centered_and_justified(|ui| ui.label(*text));
+                    });
+                }
+                Body::Password {
+                    prompt,
+                    retry,
+                    typed,
+                } => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        password_prompt(ui, prompt, *retry, typed, &mut action);
                     });
                 }
                 Body::Start => {
@@ -322,6 +340,48 @@ fn tab_bar(
         *hovered = now_hovered;
         ui.ctx().request_repaint();
     }
+}
+
+/// ssh's question, with the failure above it when it asks again. Enter or
+/// Connect answers.
+fn password_prompt(
+    ui: &mut egui::Ui,
+    prompt: &str,
+    retry: bool,
+    typed: &mut String,
+    action: &mut Option<Action>,
+) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() / 3.0).max(0.0));
+        if retry {
+            ui.colored_label(ui.visuals().error_fg_color, "Wrong password. Try again.");
+            ui.add_space(8.0);
+        }
+        ui.label(prompt.trim());
+        ui.add_space(8.0);
+        let mut answer = false;
+        ui.horizontal(|ui| {
+            let width = 320.0_f32.min(ui.available_width() - 90.0).max(120.0);
+            ui.add_space(((ui.available_width() - width - 90.0) / 2.0).max(0.0));
+            let field = ui.add(
+                egui::TextEdit::singleline(typed)
+                    .password(true)
+                    .desired_width(width),
+            );
+            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                answer = true;
+            }
+            if ui.memory(|m| m.focused().is_none()) {
+                field.request_focus();
+            }
+            if ui.button("Connect").clicked() {
+                answer = true;
+            }
+        });
+        if answer {
+            *action = Some(Action::Answer);
+        }
+    });
 }
 
 /// The address bar: Enter or Connect connects to what was typed.
