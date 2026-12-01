@@ -41,6 +41,14 @@ impl FakeServer {
             .expect("read from the session")
     }
 
+    /// The payload of `len` bytes after the message just received.
+    pub async fn recv_payload(&mut self, len: u32) -> bytes::Bytes {
+        tokio::time::timeout(WAIT, self.reader.read_payload(len))
+            .await
+            .expect("the session sent no payload")
+            .expect("read a payload from the session")
+    }
+
     /// Send any message with no payload.
     pub async fn send(&mut self, msg: ServerMsg) {
         self.send_with_payloads(msg, &[]).await;
@@ -178,8 +186,17 @@ impl FakeWindow {
     /// Copy on Windows: text, or something else, as the clipboard thread
     /// reports it.
     pub fn copy(&self, text: bool) {
+        self.clipboard(FromWin::Local {
+            text,
+            image: false,
+            files: vec![],
+        });
+    }
+
+    /// Send what the clipboard thread reports: a copy, or a paste.
+    pub fn clipboard(&self, event: FromWin) {
         self.clip_events
-            .send(FromWin::Local { text })
+            .send(event)
             .expect("the session stopped taking clipboard changes");
     }
 

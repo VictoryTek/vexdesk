@@ -75,9 +75,9 @@ To build from source, see [docs/development.md](docs/development.md).
 
 `vexdesk` is a native Windows viewer for a `gliff-server` remote (tested
 against GNOME):
-video, mouse, keyboard, text clipboard and cursor. Super and Alt+Tab go to the
-remote; Shift+Esc gives the keyboard back to Windows and a click takes it
-again. It needs the Windows OpenSSH client (built into Windows 10 and 11).
+video, mouse, keyboard, clipboard (text, pictures and files) and cursor.
+Super and Alt+Tab go to the remote; Shift+Esc gives the keyboard back to
+Windows and a click takes it again. It needs the Windows OpenSSH client (built into Windows 10 and 11).
 The viewer has no console window, so for now it logs in with an ssh key or
 agent only; a password prompt in the app comes later. With no address it
 opens on a start screen with an address bar; `vexdesk user@host` opens that
@@ -98,8 +98,7 @@ vexdesk user@host
 ```
 
 Or build it from source: `cargo run --release -p vexdesk -- user@host`.
-Not yet in the Windows viewer: files and images in the clipboard, non-US
-keyboard layouts, reconnecting.
+Not yet in the Windows viewer: non-US keyboard layouts.
 
 ## Use
 

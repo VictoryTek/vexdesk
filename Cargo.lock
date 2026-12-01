@@ -3846,6 +3846,7 @@ dependencies = [
  "gliff-proto",
  "gliff-sw",
  "gliff-transport",
+ "png",
  "serde",
  "tokio",
  "toml",
