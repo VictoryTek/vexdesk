@@ -94,8 +94,8 @@ impl Server {
         // ssh asks the same again when the answer was wrong.
         let mut last: Option<String> = None;
         loop {
-            let stream = match imp::accept(&mut listener).await {
-                Ok(stream) => stream,
+            let mut conn = match imp::accept(&mut listener).await {
+                Ok(conn) => conn,
                 Err(e) => {
                     tracing::warn!("a password prompt could not reach the app: {e}");
                     // A Windows pipe that cannot be made again stays broken.
@@ -105,7 +105,7 @@ impl Server {
                     continue;
                 }
             };
-            let answered = answer(stream, &askpass.token, |prompt| {
+            let answered = answer(conn.stream(), &askpass.token, |prompt| {
                 let retry = last.as_ref() == Some(&prompt);
                 last = Some(prompt.clone());
                 let (tx, rx) = oneshot::channel();
@@ -171,7 +171,7 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(
 /// The app's side of one helper: check its token, take its prompt, and send
 /// back what `ask` gives for it. A refused question sends nothing.
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
+    stream: &mut S,
     token: &str,
     ask: impl FnOnce(String) -> oneshot::Receiver<String>,
 ) -> io::Result<()> {
@@ -197,7 +197,10 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     stream
         .get_mut()
         .write_all(format!("{password}\n").as_bytes())
-        .await
+        .await?;
+    // The helper hangs up once it has read the answer; ours goes after.
+    let _ = tokio::time::timeout(TALK_LIMIT, stream.read(&mut [0; 1])).await;
+    Ok(())
 }
 
 /// A prompt on one line: ssh's can span several.
@@ -238,6 +241,24 @@ mod imp {
         path: String,
     }
 
+    /// One helper's talk. Dropping it hangs up on the helper at once, so it
+    /// ends: a dropped tokio pipe closes only when the runtime runs again,
+    /// and a waiting helper keeps the ssh pipes it inherited open, which the
+    /// worker's runtime waits for as it ends.
+    pub struct Conn(NamedPipeServer);
+
+    impl Conn {
+        pub fn stream(&mut self) -> &mut NamedPipeServer {
+            &mut self.0
+        }
+    }
+
+    impl Drop for Conn {
+        fn drop(&mut self) {
+            let _ = self.0.disconnect();
+        }
+    }
+
     pub fn bind(name: &str) -> io::Result<(Listener, String)> {
         let path = format!(r"\\.\pipe\vexdesk-askpass-{name}");
         let server = ServerOptions::new()
@@ -255,13 +276,13 @@ mod imp {
 
     /// The next helper. A new pipe end waits for the one after it before
     /// this one is answered, so the pipe is never missing.
-    pub async fn accept(listener: &mut Listener) -> io::Result<NamedPipeServer> {
+    pub async fn accept(listener: &mut Listener) -> io::Result<Conn> {
         let connected = listener.server.connect().await;
         let next = ServerOptions::new()
             .reject_remote_clients(true)
             .create(&listener.path)?;
         let pipe = std::mem::replace(&mut listener.server, next);
-        connected.map(|()| pipe)
+        connected.map(|()| Conn(pipe))
     }
 
     pub async fn connect(endpoint: &std::ffi::OsStr) -> io::Result<NamedPipeClient> {
@@ -305,8 +326,17 @@ mod imp {
         Ok((Listener { listener, path }, endpoint))
     }
 
-    pub async fn accept(listener: &mut Listener) -> io::Result<UnixStream> {
-        Ok(listener.listener.accept().await?.0)
+    /// One helper's talk; dropping it closes the socket at once.
+    pub struct Conn(UnixStream);
+
+    impl Conn {
+        pub fn stream(&mut self) -> &mut UnixStream {
+            &mut self.0
+        }
+    }
+
+    pub async fn accept(listener: &mut Listener) -> io::Result<Conn> {
+        Ok(Conn(listener.listener.accept().await?.0))
     }
 
     pub async fn connect(endpoint: &std::ffi::OsStr) -> io::Result<UnixStream> {
