@@ -480,7 +480,8 @@ impl App {
         }
     }
 
-    /// The Session `id`'s worker has ended: its tab keeps the reason.
+    /// The Session `id`'s worker has ended by itself: its tab shows why,
+    /// and it is tried again in a while, until the retries are used up.
     fn ended(&mut self, id: u64, reason: Option<String>) {
         let Some(at) = self.sessions.iter().position(|s| s.id == id) else {
             return;
@@ -496,10 +497,20 @@ impl App {
             None => format!("The session with {machine} ended."),
         };
         tracing::error!("{message}");
-        self.machines.set_status(machine, Status::Failed(message));
+        self.machines.dropped(machine, message, Instant::now());
         self.failed |= reason_given;
         // The worker has nothing left to do but finish; it is not waited for.
         self.drop_session(session, false);
+        self.sync_shown();
+    }
+
+    /// Start again the Sessions whose wait is over.
+    fn retry_due(&mut self) {
+        for machine in self.machines.due(Instant::now()) {
+            tracing::info!(machine, "reconnecting");
+            self.start(machine);
+        }
+        // The shown one's new Session takes the grab's input.
         self.sync_shown();
     }
 
@@ -595,7 +606,7 @@ impl App {
         });
         let body = match (&self.usage, shown.and_then(|m| self.machines.status(m))) {
             (Some(usage), _) => Body::Message(usage),
-            (None, Some(Status::Connecting)) if asking.is_some() => {
+            (None, Some(Status::Connecting | Status::Reconnecting { .. })) if asking.is_some() => {
                 let (question, typed) = asking.expect("asking");
                 Body::Password {
                     prompt: &question.prompt,
@@ -605,6 +616,10 @@ impl App {
             }
             (None, None) => Body::Start,
             (None, Some(Status::Failed(message))) => Body::Message(message),
+            (None, Some(Status::Reconnecting { attempt, reason })) => {
+                connecting = format!("{reason}\nReconnecting… (attempt {attempt})");
+                Body::Message(&connecting)
+            }
             (None, Some(Status::Stopped)) => {
                 Body::Message("Not connected. Click the tab to connect.")
             }
@@ -1003,6 +1018,13 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.follow_layout();
+        if self
+            .machines
+            .next_retry()
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.retry_due();
+        }
         if self.resize_due.is_some_and(|due| Instant::now() >= due) {
             self.resize_due = None;
             self.request_resize();
@@ -1019,6 +1041,7 @@ impl ApplicationHandler<AppEvent> for App {
         match self
             .resize_due
             .into_iter()
+            .chain(self.machines.next_retry())
             .chain(poll)
             .chain(repaint_at)
             .min()

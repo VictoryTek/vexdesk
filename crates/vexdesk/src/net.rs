@@ -931,6 +931,51 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_stream_reconnects_with_a_new_hello_and_shows_a_frame() {
+        use crate::machines::{Machines, Status, RETRY_DELAY};
+        run_local(async {
+            let mut machines = Machines::load(None);
+            let now = std::time::Instant::now();
+            machines.connect("ana@box");
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            machines.set_status("ana@box", Status::Connected);
+
+            // The link drops: the Session ends, and its tab reconnects.
+            server.drop_stream();
+            fake::ended(task)
+                .await
+                .expect("a dropped stream ends cleanly");
+            machines.dropped("ana@box", "gone".into(), now);
+            assert!(matches!(
+                machines.status("ana@box"),
+                Some(Status::Reconnecting { attempt: 1, .. })
+            ));
+            assert_eq!(machines.due(now + RETRY_DELAY), vec!["ana@box".to_owned()]);
+
+            // The new Session says Hello again and shows a frame.
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            machines.set_status("ana@box", Status::Connected);
+            let frames = encode(320, 240, false, &grey(320, 240), 1);
+            server.send_frame(1, true, &frames[0].main, &[]).await;
+            assert!(matches!(
+                server.recv().await,
+                ClientMsg::FrameAck { frame_id: 1, .. }
+            ));
+            assert!(matches!(window.event().await, UiEvent::Frame));
+            assert!(window.take_picture().is_some());
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    #[test]
     fn a_stream_dropped_mid_handshake_ends_the_session() {
         run_local(async {
             let (mut server, _window, task) = fake::start(US);

@@ -300,6 +300,7 @@ fn tab_bar(
                 let (label, hint) = match status {
                     Status::Connecting => (format!("{machine} …"), "Connecting"),
                     Status::Connected => (machine.to_owned(), "Connected"),
+                    Status::Reconnecting { .. } => (format!("{machine} …"), "Reconnecting"),
                     Status::Failed(_) => {
                         (format!("{machine} (not connected)"), "Click to try again")
                     }
@@ -312,7 +313,7 @@ fn tab_bar(
                         *action = Some(Action::Connect(machine.to_owned()));
                     }
                     if hovered.as_deref() == Some(machine) {
-                        let running = matches!(status, Status::Connecting | Status::Connected);
+                        let running = status.running();
                         let (word, hint, act): (_, _, fn(String) -> Action) = if running {
                             ("Stop", "End the session, keep the tab", Action::Stop)
                         } else {
