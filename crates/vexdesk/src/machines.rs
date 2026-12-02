@@ -121,7 +121,7 @@ pub struct Machines {
     config: Config,
     /// The tabs: the remembered Machines, then this run's new ones.
     tabs: Vec<(String, Status)>,
-    /// The tab on screen, or `None` for the start screen.
+    /// The tab on screen, if any.
     shown: Option<String>,
     /// The ssh password last typed for each Machine, until its Session is
     /// stopped or the app closes.
@@ -132,7 +132,7 @@ pub struct Machines {
 
 impl Machines {
     /// Start with the config at `path`: a tab per remembered Machine, none
-    /// running, and the start screen shown.
+    /// running, and none shown.
     pub fn load(path: Option<PathBuf>) -> Self {
         let config = path.as_deref().map(Config::load).unwrap_or_default();
         let tabs = config
@@ -189,7 +189,7 @@ impl Machines {
         Some(machine.to_owned())
     }
 
-    /// Show a tab, or the start screen with `None`. An unknown Machine is
+    /// Show a tab, or none with `None`. An unknown Machine is
     /// ignored.
     pub fn show(&mut self, machine: Option<&str>) {
         match machine {
@@ -205,7 +205,7 @@ impl Machines {
         }
     }
 
-    /// The tab on screen, or `None` for the start screen.
+    /// The tab on screen, if any.
     pub fn shown(&self) -> Option<&str> {
         self.shown.as_deref()
     }
@@ -242,7 +242,7 @@ impl Machines {
     /// Remove `machine`'s tab and drop it from the remembered Machines. A
     /// running Session is stopped first, so it is not forgotten: false. When
     /// the tab was shown, the one to its right takes its place, else the one
-    /// to its left, else the start screen.
+    /// to its left, else none.
     pub fn forget(&mut self, machine: &str) -> bool {
         let Some(at) = self.tabs.iter().position(|(m, _)| m == machine) else {
             return false;
@@ -784,11 +784,7 @@ mod tests {
         m.set_status("ana@box", Status::Failed("gone".into()));
         // A later run reads it back, and keeps it when it saves again.
         let mut m = Machines::load(file.path());
-        assert_eq!(
-            m.shown(),
-            None,
-            "before the restore, the start screen shows"
-        );
+        assert_eq!(m.shown(), None, "before the restore, no tab shows");
         m.connect("bo@box");
         m.set_status("bo@box", Status::Connected);
         assert_eq!(

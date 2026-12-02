@@ -180,6 +180,15 @@ pub fn paint_plus(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.line_segment([c + egui::vec2(0.0, -d), c + egui::vec2(0.0, d)], s);
 }
 
+/// `go-next-symbolic`, a right arrow centered at `c`.
+pub fn paint_next(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let d = 5.5;
+    let s = Stroke::new(2.0, color);
+    painter.line_segment([c + egui::vec2(-d, 0.0), c + egui::vec2(d, 0.0)], s);
+    painter.line_segment([c + egui::vec2(d - 4.5, -4.5), c + egui::vec2(d, 0.0)], s);
+    painter.line_segment([c + egui::vec2(d - 4.5, 4.5), c + egui::vec2(d, 0.0)], s);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
