@@ -16,6 +16,7 @@ use winit::event::WindowEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::Window;
 
+use crate::adwaita::{self, alpha, Mark, Palette};
 use crate::machines::Status;
 use crate::view::{self, Fit};
 
@@ -73,9 +74,6 @@ pub struct Gui {
     video: HashMap<String, Video>,
     /// What is typed in the address bar.
     address: String,
-    /// The tab under the pointer in the last frame, which shows its Stop or
-    /// Forget.
-    hovered: Option<String>,
     /// The modifier keys held now.
     modifiers: ModifiersState,
     /// When egui asked to be drawn again, if it did.
@@ -94,6 +92,7 @@ impl Gui {
         let ctx = egui::Context::default();
         // Ctrl+plus and Ctrl+minus belong to the remote.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        adwaita::install(&ctx);
         let mut config = WgpuConfiguration {
             // Each remote frame on screen as soon as it can be, not queued.
             surface: SurfaceConfig::LOW_LATENCY,
@@ -129,7 +128,6 @@ impl Gui {
             painter,
             video: HashMap::new(),
             address: String::new(),
-            hovered: None,
             modifiers: ModifiersState::empty(),
             repaint_at: None,
         })
@@ -241,13 +239,18 @@ impl Gui {
         let input = self.state.take_egui_input(window);
         let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
-        let hovered = &mut self.hovered;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             if !scene.tabs.is_empty() {
+                let header = Palette::of(ui.visuals().dark_mode).header;
                 egui::Panel::top("tabs")
                     .exact_size(TAB_BAR)
-                    .show(ui, |ui| tab_bar(ui, &scene, hovered, &mut action));
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(header)
+                            .inner_margin(egui::Margin::symmetric(6, 0)),
+                    )
+                    .show(ui, |ui| tab_bar(ui, &scene, &mut action));
             }
             match &mut scene.body {
                 Body::Picture(fit) => {
@@ -266,8 +269,16 @@ impl Gui {
                     });
                 }
                 Body::Message(text) => {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        ui.centered_and_justified(|ui| ui.label(*text));
+                    // As on Linux: dim white over the black where the picture goes.
+                    let frame = egui::Frame::NONE
+                        .fill(Color32::BLACK)
+                        .inner_margin(egui::Margin::same(24));
+                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                        let size = ui.style().text_styles[&egui::TextStyle::Body].size * 1.15;
+                        let text = egui::RichText::new(*text)
+                            .size(size)
+                            .color(Color32::from_white_alpha(179));
+                        ui.centered_and_justified(|ui| ui.label(text));
                     });
                 }
                 Body::Password {
@@ -340,67 +351,124 @@ fn clipboard_has_text() -> bool {
     true
 }
 
-/// A tab per Machine, then the + for the start screen. A hovered tab shows
-/// Stop on a running Session, Forget on one that is not.
-fn tab_bar(
-    ui: &mut egui::Ui,
-    scene: &Scene,
-    hovered: &mut Option<String>,
-    action: &mut Option<Action>,
-) {
-    let mut now_hovered = None;
+/// A tab per Machine, then the + for the start screen.
+fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
     // More tabs than fit scroll sideways, with the wheel or by dragging.
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             for &(machine, status, paste) in &scene.tabs {
-                // Words, not symbols: egui's built-in fonts lack most of them.
-                let (label, hint) = match status {
-                    Status::Connecting => (format!("{machine} …"), "Connecting"),
-                    Status::Connected => (machine.to_owned(), "Connected"),
-                    Status::Reconnecting { .. } => (format!("{machine} …"), "Reconnecting"),
-                    Status::Failed(_) => {
-                        (format!("{machine} (not connected)"), "Click to try again")
-                    }
-                    Status::Stopped => (format!("{machine} (not connected)"), "Click to connect"),
-                };
-                let selected = scene.shown == Some(machine);
-                let group = ui.horizontal(|ui| {
-                    let tab = ui.selectable_label(selected, label).on_hover_text(hint);
-                    if tab.clicked() {
-                        *action = Some(Action::Connect(machine.to_owned()));
-                    }
-                    if let Some(p) = paste {
-                        paste_progress(ui, machine, p, action);
-                    }
-                    if hovered.as_deref() == Some(machine) {
-                        let running = status.running();
-                        let (word, hint, act): (_, _, fn(String) -> Action) = if running {
-                            ("Stop", "End the session, keep the tab", Action::Stop)
-                        } else {
-                            ("Forget", "Remove the tab", Action::Forget)
-                        };
-                        if ui.small_button(word).on_hover_text(hint).clicked() {
-                            *action = Some(act(machine.to_owned()));
-                        }
-                    }
-                });
-                if ui.rect_contains_pointer(group.response.rect) {
-                    now_hovered = Some(machine.to_owned());
+                machine_tab(ui, machine, status, scene.shown == Some(machine), action);
+                if let Some(p) = paste {
+                    paste_progress(ui, machine, p, action);
                 }
             }
-            let add = ui
-                .selectable_label(scene.shown.is_none(), "+")
-                .on_hover_text("Connect to a Machine");
+            let add = add_button(ui, scene.shown.is_none()).on_hover_text("Connect to a Machine");
             if add.clicked() {
                 *action = Some(Action::StartScreen);
             }
         })
     });
-    // A tab that gains or loses its button is drawn again at once.
-    if *hovered != now_hovered {
-        *hovered = now_hovered;
-        ui.ctx().request_repaint();
+}
+
+/// A Machine's tab, as on Linux: one pill with the name, then a slot that
+/// shows whether it is connected and, under the pointer, turns into Stop for
+/// a running Session or Forget for the rest.
+fn machine_tab(
+    ui: &mut egui::Ui,
+    machine: &str,
+    status: &Status,
+    shown: bool,
+    action: &mut Option<Action>,
+) {
+    let p = Palette::of(ui.visuals().dark_mode);
+    let running = status.running();
+    let hint = match status {
+        Status::Connecting => "Connecting",
+        Status::Connected => "Connected",
+        Status::Reconnecting { .. } => "Reconnecting",
+        Status::Failed(_) => "Click to try again",
+        Status::Stopped => "Click to connect",
+    };
+    // A Machine with no Session has a dimmed name (Adwaita's dim-label).
+    let text = if running { p.fg } else { alpha(p.fg, 0.55) };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(machine.to_owned(), font, text);
+    const SLOT: f32 = 22.0;
+    let label = galley.size();
+    let size = egui::vec2(
+        12.0 + label.x + 2.0 + SLOT + 4.0,
+        (label.y + 10.0).max(SLOT),
+    );
+    let (rect, tab) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    let slot_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - 4.0 - SLOT / 2.0, rect.center().y),
+        egui::Vec2::splat(SLOT),
+    );
+    // Added after the tab, so it is on top and takes its own clicks. Neither
+    // takes keyboard focus: keys on the picture go to egui too.
+    let slot = ui
+        .interact(slot_rect, tab.id.with("slot"), egui::Sense::CLICK)
+        .on_hover_text(if running {
+            "End the session, keep the tab"
+        } else {
+            "Remove the tab"
+        });
+    let mark = Mark::of(matches!(status, Status::Connected), running, slot.hovered());
+    if slot.clicked() {
+        let act: fn(String) -> Action = if running {
+            Action::Stop
+        } else {
+            Action::Forget
+        };
+        *action = Some(act(machine.to_owned()));
     }
+    let tint = if shown {
+        0.14
+    } else if ui.rect_contains_pointer(rect) {
+        0.07
+    } else {
+        0.0
+    };
+    let painter = ui.painter();
+    if tint > 0.0 {
+        painter.rect_filled(rect, egui::CornerRadius::same(8), alpha(p.fg, tint));
+    }
+    // egui's built-in font has no bold: the name is drawn twice, a physical
+    // pixel apart.
+    let at = Pos2::new(rect.left() + 12.0, rect.center().y - label.y / 2.0);
+    let px = 1.0 / ui.ctx().pixels_per_point();
+    painter.galley(at, galley.clone(), text);
+    painter.galley(at + egui::vec2(px, 0.0), galley, text);
+    // The slot's icon is at 55 % until the pointer is on it.
+    let icon = if slot.hovered() {
+        p.fg
+    } else {
+        alpha(p.fg, 0.55)
+    };
+    mark.paint(painter, slot_rect.center(), icon, &p);
+    if tab.on_hover_text(hint).clicked() {
+        *action = Some(Action::Connect(machine.to_owned()));
+    }
+}
+
+/// The + as a flat button, tinted while the start screen shows.
+fn add_button(ui: &mut egui::Ui, shown: bool) -> egui::Response {
+    let p = Palette::of(ui.visuals().dark_mode);
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::CLICK);
+    let tint = if shown || response.is_pointer_button_down_on() {
+        0.14
+    } else if response.hovered() {
+        0.07
+    } else {
+        0.0
+    };
+    if tint > 0.0 {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), alpha(p.fg, tint));
+    }
+    adwaita::paint_plus(ui.painter(), rect.center(), p.fg);
+    response
 }
 
 /// A paste that takes a while: a bar, and Cancel to stop it.
@@ -411,7 +479,12 @@ fn paste_progress(ui: &mut egui::Ui, machine: &str, p: &Progress, action: &mut O
         // No total: the bar moves to show the paste is alive.
         None => egui::ProgressBar::new(0.0).animate(true),
     };
-    ui.add(bar.desired_width(80.0)).on_hover_text(hint);
+    ui.scope(|ui| {
+        // The bar writes its percentage in the selection stroke's colour,
+        // which is now the faint focus ring.
+        ui.visuals_mut().override_text_color = Some(ui.visuals().text_color());
+        ui.add(bar.desired_width(80.0)).on_hover_text(hint);
+    });
     if ui
         .small_button("Cancel")
         .on_hover_text("Stop the paste")

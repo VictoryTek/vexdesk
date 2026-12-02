@@ -17,6 +17,7 @@
 // No console window. Tests keep theirs, for their output.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod adwaita;
 mod askpass;
 mod clip;
 mod cursor;
