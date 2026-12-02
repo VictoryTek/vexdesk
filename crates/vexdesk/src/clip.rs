@@ -7,8 +7,11 @@
 //! only when an application pastes, which is when it is fetched.
 //!
 //! Text crosses as UTF-8, a picture (`CF_DIB`) as PNG, and copied files
-//! (`CF_HDROP`) as the offer's file list, served from disk; pasted files are
-//! fetched into a spool directory first and handed over as its paths.
+//! (`CF_HDROP`) as the offer's file list, served from disk. The remote's
+//! files go on the Windows clipboard as virtual files, as Remote Desktop
+//! does: an OLE data object names them (`CFSTR_FILEDESCRIPTORW`) and hands
+//! out a stream per file (`CFSTR_FILECONTENTS`) that fetches it only when
+//! read, so a copy alone fetches nothing.
 //!
 //! Two halves, joined by channels: a [`Bridge`] on the session's thread runs
 //! the shared transfer engine, and on Windows a thread of its own owns a
@@ -19,10 +22,13 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod formats;
+#[cfg(windows)]
+mod ole;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;
+use std::io;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -38,17 +44,19 @@ use gliff_proto::clipboard::{
     forwardable_mimes, is_text_mime, validate_files, MAX_ITEM, TEXT_MIME, WINDOW,
 };
 use gliff_proto::{ClipboardFile, ClipboardItem, ClipboardMsg};
-use gliff_transport::clipboard::files::{
-    fetch_files, list_files, open_source, retire, LocalFiles, Spool,
-};
+use gliff_transport::clipboard::files::{list_files, open_source, LocalFiles};
 use gliff_transport::clipboard::progress::{describe_files, describe_mime, Jobs, Meter, Progress};
-use gliff_transport::clipboard::{Event, ReadSource, TransferError, Transfers};
+use gliff_transport::clipboard::{ChunkSink, Event, ReadSource, TransferError, Transfers};
 use tokio::sync::{mpsc, oneshot, OnceCell};
+use tokio::task::JoinSet;
 
 /// How long the Windows side waits for the local text or picture to be read.
 const READ_WAIT: Duration = Duration::from_secs(10);
 /// The wire type of a picture.
 pub const PNG_MIME: &str = "image/png";
+/// How long a paste of files waits, with no file being read, for Windows to
+/// open the next one before the paste counts as over.
+const STREAM_GRACE: Duration = Duration::from_secs(5);
 
 /// What a clipboard offer holds, of the kinds forwarded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,17 +75,15 @@ impl Kinds {
         match kind {
             Kind::Text => self.text,
             Kind::Image => self.image,
-            Kind::Files => self.files,
         }
     }
 }
 
-/// One kind of clipboard content.
+/// A kind of clipboard content pasted whole; files are read as streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,
     Image,
-    Files,
 }
 
 /// The remote's content, fetched for a paste.
@@ -86,8 +92,6 @@ pub enum Pasted {
     Text(String),
     /// A PNG.
     Image(Vec<u8>),
-    /// The top-level pasted files and folders, in the spool.
-    Files(Vec<PathBuf>),
 }
 
 /// From the Windows clipboard thread to the session.
@@ -99,18 +103,35 @@ pub enum FromWin {
         image: bool,
         files: Vec<PathBuf>,
     },
-    /// An application pastes the remote's `kind`: fetch it and answer.
+    /// An application pastes the remote's text or picture: fetch it and
+    /// answer.
     Paste {
         serial: u32,
         kind: Kind,
         reply: Sender<Result<Pasted, String>>,
+    },
+    /// An application read the names of the remote's files, as a paste
+    /// does before it reads any file.
+    Listed { serial: u32 },
+    /// An application reads the remote's file `index` of the offer: fetch
+    /// it into `chunks`, each chunk as it comes and then `None` once the
+    /// whole file is in. A channel closed before that is a failed read.
+    Stream {
+        serial: u32,
+        index: u32,
+        chunks: mpsc::Sender<Option<Bytes>>,
     },
 }
 
 /// From the session to the Windows clipboard thread.
 pub enum ToWin {
     /// The remote's selection changed: put (or withdraw) delayed formats.
-    Remote { serial: u32, kinds: Kinds },
+    /// `files` is the offer's file list, checked, when `kinds.files`.
+    Remote {
+        serial: u32,
+        kinds: Kinds,
+        files: Vec<ClipboardFile>,
+    },
     /// Read the text (as UTF-8) or the picture (as PNG) now on the Windows
     /// clipboard, for the remote's request.
     Read {
@@ -199,21 +220,20 @@ struct RemoteOffer {
     serial: u32,
     kinds: Kinds,
     files: Vec<ClipboardFile>,
-    /// The spooled top-level paths, fetched once per offer.
-    spooled: Rc<OnceCell<Vec<PathBuf>>>,
     /// The picture, fetched once per offer, so a paste after one that gave
     /// up waiting gets the same fetch.
     picture: Rc<OnceCell<Vec<u8>>>,
-    spool: Option<Rc<Spool>>,
-    /// The job fetching the files, which a later paste joins.
-    files_job: Option<u32>,
+    /// The job of the paste reading the files, and its way to take the
+    /// next file Windows opens.
+    files_job: Option<(u32, mpsc::UnboundedSender<FileRead>)>,
+    /// After a Cancel, reads are refused until a new paste reads the file
+    /// names, so the cancelled paste does not go on with its next file.
+    refusing: bool,
 }
 
-/// Where pasted files are spooled: under the temp directory, which on
-/// Windows is the user's own.
-pub fn spool_base() -> PathBuf {
-    std::env::temp_dir().join("vexdesk").join("clipboard")
-}
+/// One file of the offer to fetch into a reader's stream: its index, size
+/// and the stream.
+type FileRead = (u32, u64, mpsc::Sender<Option<Bytes>>);
 
 /// The session's half: runs the transfer engine for the clipboard thread.
 pub struct Bridge {
@@ -268,17 +288,15 @@ impl Bridge {
     }
 
     /// Stop every paste in progress: each fetch is aborted, which tells the
-    /// remote, and files half spooled for the offer are removed.
+    /// remote, and a file being read fails.
     pub fn cancel_pastes(&self) {
         let ids: Vec<u32> = self.running.borrow_mut().drain().collect();
         for id in ids {
             self.jobs.cancel(id);
         }
-        // The aborted fetches drop their hold on the spool; with the offer's
-        // gone too, it is deleted. Files already handed over stay.
         if let Some(offer) = self.remote.borrow_mut().as_mut() {
-            if !offer.spooled.initialized() {
-                offer.spool = None;
+            if offer.files_job.take().is_some() {
+                offer.refusing = true;
             }
         }
     }
@@ -342,25 +360,32 @@ impl Bridge {
                 // The remote's selection now holds the clipboard, so ours is
                 // no longer on offer.
                 self.revoke_local();
+                // Checked once here, as Windows is told the names at once.
+                let files = match validate_files(&files) {
+                    Ok(()) => files,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the remote's copied files are not offered");
+                        Vec::new()
+                    }
+                };
                 let kinds = Kinds {
                     text: mime_types.iter().any(|m| is_text_mime(m)),
                     image: mime_types.iter().any(|m| m == PNG_MIME),
                     files: !files.is_empty(),
                 };
-                let previous = self.remote.replace(Some(RemoteOffer {
+                self.remote.replace(Some(RemoteOffer {
+                    serial,
+                    kinds,
+                    files: files.clone(),
+                    picture: Rc::default(),
+                    files_job: None,
+                    refusing: false,
+                }));
+                self.win.send(ToWin::Remote {
                     serial,
                     kinds,
                     files,
-                    spooled: Rc::default(),
-                    picture: Rc::default(),
-                    spool: None,
-                    files_job: None,
-                }));
-                // An application may still be reading the old files.
-                if let Some(spool) = previous.and_then(|p| p.spool) {
-                    retire(spool);
-                }
-                self.win.send(ToWin::Remote { serial, kinds });
+                });
             }
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
             None => {}
@@ -517,7 +542,57 @@ impl Bridge {
                 kind,
                 reply,
             } => self.paste(serial, kind, reply),
+            FromWin::Stream {
+                serial,
+                index,
+                chunks,
+            } => self.stream_file(serial, index, chunks),
+            FromWin::Listed { serial } => {
+                if let Some(offer) = self.remote.borrow_mut().as_mut() {
+                    if offer.serial == serial {
+                        offer.refusing = false;
+                    }
+                }
+            }
         }
+    }
+
+    /// An application reads one of the remote's files. All the files read
+    /// for one paste share a job, so the tab shows one bar for them and
+    /// Cancel stops them all; a read with no job running starts one.
+    fn stream_file(&self, serial: u32, index: u32, chunks: mpsc::Sender<Option<Bytes>>) {
+        let mut remote = self.remote.borrow_mut();
+        // Dropping `chunks` fails the read.
+        let Some(offer) = remote
+            .as_mut()
+            .filter(|o| o.serial == serial && o.kinds.files)
+        else {
+            return;
+        };
+        let Some(file) = offer.files.get(index as usize).filter(|f| !f.dir) else {
+            return;
+        };
+        if offer.refusing {
+            return;
+        }
+        let mut read = (index, file.size, chunks);
+        if let Some((id, tx)) = &offer.files_job {
+            if self.running.borrow().contains(id) {
+                match tx.send(read) {
+                    Ok(()) => return,
+                    Err(mpsc::error::SendError(r)) => read = r,
+                }
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(read);
+        let (label, total) = describe_files(&offer.files);
+        let wanted = offer.files.iter().filter(|f| !f.dir).count();
+        let transfers = self.transfers.clone();
+        let id = self.run_job(label, total, |meter| {
+            paste_files(transfers, serial, wanted, rx, meter)
+        });
+        offer.files_job = Some((id, tx));
     }
 
     /// An application pastes the remote's `kind`: fetch it.
@@ -566,62 +641,117 @@ impl Bridge {
                     }
                 });
             }
-            // Windows gives up on a paste after 30 s and the user pastes
-            // again: that paste waits for the fetch already running, so the
-            // tab keeps one bar, and a cancel answers it too.
-            Kind::Files
-                if offer
-                    .files_job
-                    .is_some_and(|id| self.running.borrow().contains(&id)) =>
-            {
-                let spooled = offer.spooled.clone();
-                tokio::task::spawn_local(async move {
-                    // A failed or cancelled fetch is the running job's to
-                    // report; this paste is just let go.
-                    let joined = spooled
-                        .get_or_try_init(|| async { Err(TransferError::Aborted) })
-                        .await;
-                    if let Ok(paths) = joined {
-                        let _ = reply.send(Ok(Pasted::Files(paths.clone())));
-                    }
-                });
-            }
-            Kind::Files => {
-                // Checked before the sizes are summed for the progress.
-                if let Err(e) = validate_files(&offer.files) {
-                    let _ = reply.send(Err(e.to_string()));
-                    return;
-                }
-                if offer.spool.is_none() {
-                    match Spool::create_in(&spool_base()) {
-                        Ok(s) => offer.spool = Some(Rc::new(s)),
-                        Err(e) => {
-                            let _ = reply.send(Err(format!("clipboard spool: {e}")));
-                            return;
-                        }
-                    }
-                }
-                let files = offer.files.clone();
-                let spooled = offer.spooled.clone();
-                let spool = offer.spool.clone().expect("just created");
-                let (label, total) = describe_files(&files);
-                offer.files_job = Some(self.run_job(label, total, |meter| async move {
-                    let fetched = spooled
-                        .get_or_try_init(|| fetch_files(&transfers, &files, serial, &spool, &meter))
-                        .await;
-                    match fetched {
-                        Ok(paths) => {
-                            let _ = reply.send(Ok(Pasted::Files(paths.clone())));
-                            Ok(())
-                        }
-                        Err(e) => {
-                            let _ = reply.send(Err(e.to_string()));
-                            Err(e)
-                        }
-                    }
-                }));
-            }
         }
+    }
+}
+
+/// The job of one paste of files: fetch each file Windows opens, as it
+/// opens it, into its reader. Done once every file of the offer was read,
+/// or when no file is being read and none is opened for a while (Explorer
+/// may skip some, or stop). A failed fetch fails the paste; a reader that
+/// lets go (Explorer's own Cancel) does not.
+async fn paste_files(
+    transfers: Transfers,
+    serial: u32,
+    wanted: usize,
+    mut reads: mpsc::UnboundedReceiver<FileRead>,
+    meter: Meter,
+) -> Result<(), TransferError> {
+    // Dropped with the job, which aborts every fetch still going.
+    let mut reading = JoinSet::new();
+    let mut done = HashSet::new();
+    loop {
+        let read = if reading.is_empty() && done.len() >= wanted {
+            // A read already sent is taken, as at the end of the grace.
+            match reads.try_recv() {
+                Ok(read) => read,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            tokio::select! {
+            Some(read) = reads.recv() => read,
+            Some(joined) = reading.join_next() => {
+                match joined {
+                    Ok((index, Ok(true))) => {
+                        done.insert(index);
+                    }
+                    Ok((_, Ok(false))) => {}
+                    Ok((_, Err(e))) => return Err(e),
+                    Err(e) => return Err(io::Error::other(e).into()),
+                }
+                continue;
+            }
+            () = tokio::time::sleep(STREAM_GRACE), if reading.is_empty() => {
+                // A read sent just as the wait ran out is still taken: once
+                // this returns, the job is gone and a read starts a new one.
+                match reads.try_recv() {
+                    Ok(read) => read,
+                    Err(_) => return Ok(()),
+                }
+            }
+            }
+        };
+        let (index, size, chunks) = read;
+        let fetch = read_file(
+            transfers.clone(),
+            serial,
+            index,
+            size,
+            chunks,
+            meter.clone(),
+        );
+        reading.spawn_local(async move { (index, fetch.await) });
+    }
+}
+
+/// Fetch file `index` into its reader's stream and mark the end. True when
+/// the whole file went in; false when the reader let go first.
+async fn read_file(
+    transfers: Transfers,
+    serial: u32,
+    index: u32,
+    size: u64,
+    chunks: mpsc::Sender<Option<Bytes>>,
+    meter: Meter,
+) -> Result<bool, TransferError> {
+    let end = chunks.clone();
+    let fetched = transfers
+        .fetch(
+            ClipboardItem::File(index),
+            serial,
+            meter.wrap(StreamSink(chunks)),
+            Some(size),
+        )
+        .await;
+    if end.is_closed() {
+        return Ok(false);
+    }
+    let got = fetched?;
+    if got != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {index}: got {got} of {size} bytes"),
+        )
+        .into());
+    }
+    // Only now, with every byte in, does the reader see the end.
+    Ok(end.send(None).await.is_ok())
+}
+
+/// A reader's stream as a sink. The end is marked by [`read_file`] once the
+/// size is checked, so a short file is never passed off as whole.
+struct StreamSink(mpsc::Sender<Option<Bytes>>);
+
+impl ChunkSink for StreamSink {
+    async fn write(&mut self, chunk: Bytes) -> io::Result<()> {
+        self.0
+            .send(Some(chunk))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the reader let go"))
+    }
+
+    async fn finish(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -680,7 +810,7 @@ fn to_windows_text(text: &str) -> Vec<u16> {
 mod win {
     use std::cell::RefCell;
     use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -698,22 +828,24 @@ mod win {
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetMessageW, PostMessageW, PostQuitMessage,
-        RegisterClassW, HWND_MESSAGE, MSG, WM_APP, WM_CLIPBOARDUPDATE, WM_RENDERFORMAT, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetMessageW, GetWindowThreadProcessId,
+        PostMessageW, PostQuitMessage, RegisterClassW, HWND_MESSAGE, MSG, WM_APP,
+        WM_CLIPBOARDUPDATE, WM_RENDERFORMAT, WNDCLASSW,
     };
 
-    use super::formats::{dib_to_png, dropfiles, parse_dropfiles, png_to_dib};
-    use super::{from_windows_text, to_windows_text, FromWin, Kind, Kinds, Pasted, ToWin};
+    use super::formats::{dib_to_png, parse_dropfiles, png_to_dib};
+    use super::{from_windows_text, ole, to_windows_text, FromWin, Kind, Kinds, Pasted, ToWin};
 
-    const CF_DIB: u32 = 8;
-    const CF_UNICODETEXT: u32 = 13;
+    pub(super) const CF_DIB: u32 = 8;
+    pub(super) const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
     /// How long a paste waits for the remote's text before it gives up.
     const PASTE_WAIT: Duration = Duration::from_secs(10);
-    /// How long a paste waits for a picture or files. Windows gives up on a
-    /// delayed render after 30 s; the fetch goes on after this, and files
-    /// fetched for the offer are there at once for the next paste.
+    /// How long a paste waits for a picture. Windows gives up on a delayed
+    /// render after 30 s; the fetch goes on after this, and the picture is
+    /// there at once for the next paste.
     const LONG_PASTE_WAIT: Duration = Duration::from_secs(25);
 
     struct State {
@@ -729,6 +861,8 @@ mod win {
         /// other state is refused, so a copy made since (a password, say) is
         /// never served.
         offered_seq: u32,
+        /// The thread joined OLE, so files can go on the clipboard.
+        ole: bool,
     }
 
     thread_local! {
@@ -747,7 +881,6 @@ mod win {
         match kind {
             Kind::Text => CF_UNICODETEXT,
             Kind::Image => CF_DIB,
-            Kind::Files => CF_HDROP,
         }
     }
 
@@ -779,6 +912,10 @@ mod win {
     }
 
     fn run(rx: Receiver<ToWin>, events: UnboundedSender<FromWin>, wake: Arc<AtomicIsize>) {
+        let ole = ole::init();
+        if !ole {
+            tracing::warn!("OLE is not available; the remote's files are not offered");
+        }
         let class = wide("vexdesk-clipboard");
         // SAFETY: plain Win32 calls with valid arguments: `class` outlives
         // them, the window procedure is a function of this module, and `msg`
@@ -814,6 +951,9 @@ mod win {
             );
             if hwnd.is_null() || AddClipboardFormatListener(hwnd) == 0 {
                 tracing::warn!("cannot watch the clipboard; no clipboard");
+                if ole {
+                    ole::uninit();
+                }
                 return;
             }
             let exclude = RegisterClipboardFormatW(
@@ -826,6 +966,7 @@ mod win {
                     remote: None,
                     exclude,
                     offered_seq: 0,
+                    ole,
                 });
             });
             wake.store(hwnd as isize, Ordering::Release);
@@ -840,6 +981,10 @@ mod win {
             DestroyWindow(hwnd);
         }
         STATE.with(|s| *s.borrow_mut() = None);
+        // The clipboard was left clean on Quit, so nothing is rendered here.
+        if ole {
+            ole::uninit();
+        }
     }
 
     unsafe extern "system" fn wndproc(
@@ -859,7 +1004,7 @@ mod win {
                 true
             }
             WM_RENDERFORMAT => {
-                let kind = [Kind::Text, Kind::Image, Kind::Files]
+                let kind = [Kind::Text, Kind::Image]
                     .into_iter()
                     .find(|&k| format(k) == wparam as u32);
                 if let Some(kind) = kind {
@@ -886,16 +1031,33 @@ mod win {
     fn pump(hwnd: HWND) {
         while let Some(cmd) = next_command() {
             match cmd {
-                ToWin::Remote { serial, kinds } => {
-                    STATE.with(|s| {
-                        if let Some(s) = s.borrow_mut().as_mut() {
-                            s.remote = kinds.any().then_some((serial, kinds));
-                        }
+                ToWin::Remote {
+                    serial,
+                    kinds,
+                    files,
+                } => {
+                    let ole = STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        let s = s.as_mut()?;
+                        s.remote = kinds.any().then_some((serial, kinds));
+                        s.ole.then(|| s.events.clone())
                     });
-                    if kinds.any() {
-                        offer_delayed(hwnd, kinds);
-                    } else {
-                        clear_if_ours(hwnd);
+                    // Files make OLE the clipboard's owner, with the text
+                    // and picture too; without them our window stays it.
+                    let placed = match ole {
+                        Some(events) if kinds.files => ole::offer(serial, kinds, files, events),
+                        _ => false,
+                    };
+                    let kinds = Kinds {
+                        files: false,
+                        ..kinds
+                    };
+                    if !placed {
+                        if kinds.any() {
+                            offer_delayed(hwnd, kinds);
+                        } else {
+                            clear_if_ours(hwnd);
+                        }
                     }
                 }
                 ToWin::Read { image, reply } => {
@@ -935,9 +1097,18 @@ mod win {
         false
     }
 
+    /// Whether the clipboard holds our offer: our window's, or the OLE
+    /// window's on this thread that holds the remote's files.
     fn owner_is_us(hwnd: HWND) -> bool {
-        // SAFETY: no arguments; returns a handle or null.
-        unsafe { GetClipboardOwner() == hwnd }
+        // SAFETY: no pointers but the owner handle, which may be null or
+        // gone; the call then gives 0, never this thread's id.
+        unsafe {
+            let owner = GetClipboardOwner();
+            owner == hwnd
+                || (!owner.is_null()
+                    && GetWindowThreadProcessId(owner, std::ptr::null_mut())
+                        == GetCurrentThreadId())
+        }
     }
 
     fn available(format: u32) -> bool {
@@ -982,7 +1153,7 @@ mod win {
         // data later, in WM_RENDERFORMAT.
         unsafe {
             EmptyClipboard();
-            for kind in [Kind::Text, Kind::Image, Kind::Files] {
+            for kind in [Kind::Text, Kind::Image] {
                 if kinds.has(kind) {
                     SetClipboardData(format(kind), std::ptr::null_mut());
                 }
@@ -991,7 +1162,8 @@ mod win {
         }
     }
 
-    /// Empty the clipboard if what is on it is only our promise.
+    /// Empty the clipboard if what is on it is only our promise. An OLE
+    /// offer goes too: emptying makes OLE let go of its data object.
     fn clear_if_ours(hwnd: HWND) {
         if owner_is_us(hwnd) && open(hwnd) {
             // SAFETY: the clipboard is open.
@@ -1076,20 +1248,29 @@ mod win {
         }) else {
             return;
         };
+        if let Some(bytes) = fetch_paste(&events, serial, kind) {
+            set_data(format(kind), &bytes);
+        }
+    }
+
+    /// Fetch the remote's text or picture of offer `serial` for a paste,
+    /// as the bytes of its Windows format.
+    pub(super) fn fetch_paste(
+        events: &UnboundedSender<FromWin>,
+        serial: u32,
+        kind: Kind,
+    ) -> Option<Vec<u8>> {
         let (reply, answer) = std::sync::mpsc::channel();
-        if events
+        events
             .send(FromWin::Paste {
                 serial,
                 kind,
                 reply,
             })
-            .is_err()
-        {
-            return;
-        }
+            .ok()?;
         let pasted = match kind {
             Kind::Text => answer.recv_timeout(PASTE_WAIT).ok(),
-            Kind::Image | Kind::Files => match answer.recv_timeout(LONG_PASTE_WAIT) {
+            Kind::Image => match answer.recv_timeout(LONG_PASTE_WAIT) {
                 Ok(answer) => Some(answer),
                 Err(RecvTimeoutError::Timeout) => {
                     tracing::warn!(?kind, "the remote's copy is still on its way; paste again");
@@ -1102,32 +1283,25 @@ mod win {
                 }
             },
         };
-        let bytes = match pasted {
-            Some(Ok(Pasted::Text(text))) => to_windows_text(&text)
-                .iter()
-                .flat_map(|u| u.to_le_bytes())
-                .collect(),
-            Some(Ok(Pasted::Image(png))) => match png_to_dib(&png) {
-                Some(dib) => dib,
-                None => {
-                    tracing::warn!("the remote's picture does not decode");
-                    return;
-                }
-            },
-            Some(Ok(Pasted::Files(paths))) => {
-                let paths: Vec<Vec<u16>> = paths
+        match pasted? {
+            Ok(Pasted::Text(text)) => Some(
+                to_windows_text(&text)
                     .iter()
-                    .map(|p| p.as_os_str().encode_wide().collect())
-                    .collect();
-                dropfiles(&paths)
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect(),
+            ),
+            Ok(Pasted::Image(png)) => {
+                let dib = png_to_dib(&png);
+                if dib.is_none() {
+                    tracing::warn!("the remote's picture does not decode");
+                }
+                dib
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 tracing::warn!(error = %e, "paste from the remote failed");
-                return;
+                None
             }
-            None => return,
-        };
-        set_data(format(kind), &bytes);
+        }
     }
 
     /// Hand `bytes` to the open clipboard as `format`.
@@ -1220,7 +1394,8 @@ mod tests {
                 from_bridge.try_recv(),
                 Ok(ToWin::Remote {
                     serial: 9,
-                    kinds: Kinds { text: true, .. }
+                    kinds: Kinds { text: true, .. },
+                    ..
                 })
             ));
         });
@@ -1246,7 +1421,8 @@ mod tests {
                 from_bridge.try_recv(),
                 Ok(ToWin::Remote {
                     serial: 3,
-                    kinds: Kinds { text: false, .. }
+                    kinds: Kinds { text: false, .. },
+                    ..
                 })
             ));
         });

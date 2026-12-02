@@ -1,8 +1,12 @@
 //! Windows clipboard formats as the wire carries them: a `CF_HDROP` file list
-//! (a `DROPFILES` block) and a `CF_DIB` picture, which crosses as PNG. Pure
-//! byte work, so it is tested on any platform.
+//! (a `DROPFILES` block), the remote's file list as a `FILEGROUPDESCRIPTORW`
+//! and a `CF_DIB` picture, which crosses as PNG. Pure byte work, so it is
+//! tested on any platform.
+
+use gliff_proto::ClipboardFile;
 
 /// Size of the `DROPFILES` header in front of the names.
+#[cfg(test)]
 const DROPFILES_LEN: usize = 20;
 /// Size of a `BITMAPINFOHEADER`.
 const INFO_LEN: usize = 40;
@@ -47,7 +51,8 @@ pub fn parse_dropfiles(block: &[u8]) -> Vec<Vec<u16>> {
         .collect()
 }
 
-/// A `DROPFILES` block of wide names, ready for `CF_HDROP`.
+/// A `DROPFILES` block of wide names, as Explorer puts on `CF_HDROP`.
+#[cfg(test)]
 pub fn dropfiles(paths: &[Vec<u16>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(
         DROPFILES_LEN + paths.iter().map(|p| p.len() * 2 + 2).sum::<usize>() + 2,
@@ -60,6 +65,50 @@ pub fn dropfiles(paths: &[Vec<u16>]) -> Vec<u8> {
     }
     out.extend_from_slice(&[0, 0]);
     out
+}
+
+/// Size of a `FILEDESCRIPTORW`.
+const DESCRIPTOR_LEN: usize = 592;
+/// Offset of its name: flags, CLSID, size and point, attributes, three
+/// times and the size in two halves come first.
+const NAME_AT: usize = 72;
+/// Its name holds `MAX_PATH` units with the NUL.
+const NAME_UNITS: usize = 260;
+const FD_ATTRIBUTES: u32 = 0x4;
+const FD_FILESIZE: u32 = 0x40;
+const FD_PROGRESSUI: u32 = 0x4000;
+const FD_UNICODE: u32 = 0x8000_0000;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+/// The `FILEGROUPDESCRIPTORW` naming the remote's files, in offer order so
+/// the descriptor index is the file's index, with `\\` paths. `None` if a
+/// path does not fit a descriptor's name.
+pub fn file_descriptors(files: &[ClipboardFile]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(4 + files.len() * DESCRIPTOR_LEN);
+    out.extend_from_slice(&u32::try_from(files.len()).ok()?.to_le_bytes());
+    for f in files {
+        let name: Vec<u16> = f.path.replace('/', "\\").encode_utf16().collect();
+        if name.len() >= NAME_UNITS {
+            return None;
+        }
+        let mut d = [0u8; DESCRIPTOR_LEN];
+        let flags = FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI | FD_UNICODE;
+        d[0..4].copy_from_slice(&flags.to_le_bytes());
+        let attributes = if f.dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        d[36..40].copy_from_slice(&attributes.to_le_bytes());
+        d[64..68].copy_from_slice(&((f.size >> 32) as u32).to_le_bytes());
+        d[68..72].copy_from_slice(&(f.size as u32).to_le_bytes());
+        for (i, unit) in name.iter().enumerate() {
+            d[NAME_AT + i * 2..NAME_AT + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&d);
+    }
+    Some(out)
 }
 
 /// A `CF_DIB` picture as PNG. Takes 24- and 32-bit pictures, plain or with
@@ -200,6 +249,45 @@ mod tests {
         let mut past_end = dropfiles(&[wide("a")]);
         past_end[0] = 200;
         assert!(parse_dropfiles(&past_end).is_empty());
+    }
+
+    #[test]
+    fn the_remote_files_are_named_in_offer_order() {
+        let files = vec![
+            ClipboardFile {
+                path: "d".into(),
+                size: 0,
+                dir: true,
+            },
+            ClipboardFile {
+                path: "d/big \u{e9}.iso".into(),
+                size: 0x1_0000_0002,
+                dir: false,
+            },
+        ];
+        let block = file_descriptors(&files).unwrap();
+        assert_eq!(block.len(), 4 + 2 * DESCRIPTOR_LEN);
+        assert_eq!(u32_at(&block, 0), Some(2));
+        let second = &block[4 + DESCRIPTOR_LEN..];
+        assert_eq!(u32_at(&block, 4 + 36), Some(FILE_ATTRIBUTE_DIRECTORY));
+        assert_eq!(u32_at(second, 36), Some(FILE_ATTRIBUTE_NORMAL));
+        assert_eq!((u32_at(second, 64), u32_at(second, 68)), (Some(1), Some(2)));
+        let name: Vec<u16> = second[NAME_AT..NAME_AT + NAME_UNITS * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        assert_eq!(String::from_utf16(&name).unwrap(), "d\\big \u{e9}.iso");
+    }
+
+    #[test]
+    fn a_path_too_long_for_a_descriptor_gives_none() {
+        let long = ClipboardFile {
+            path: "a".repeat(NAME_UNITS),
+            size: 1,
+            dir: false,
+        };
+        assert!(file_descriptors(&[long]).is_none());
     }
 
     /// A 2x2 BITMAPINFOHEADER picture of `bits` per pixel with these
