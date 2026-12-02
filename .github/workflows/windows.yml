@@ -3,9 +3,9 @@
 #
 # Every push and pull request lints and tests the viewer. Pushing a tag
 # win-v<version> (for example win-v0.1.0) also builds vexdesk.exe and
-# publishes it as a release, which scripts/winget-install.ps1 installs. These
-# tags and versions are the fork's own: they do not touch the version in
-# Cargo.toml or upstream's v* tags. The prefix must not start with "v":
+# publishes it as a release: an MSI (packaging/windows/) and a zip, the one
+# scripts/winget-install.ps1 installs. These tags and versions are the fork's
+# own: they do not touch the version in Cargo.toml or upstream's v* tags. The prefix must not start with "v":
 # upstream's release job in ci.yml runs for every tag matching v* and fails on
 # a tag that is not its version.
 name: Windows viewer
@@ -45,10 +45,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo build --release -p vexdesk --locked
+      - run: dotnet tool install --global wix --version 5.0.2
       - name: Publish the viewer
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME -replace '^win-v', ''
           $zip = "vexdesk-$version-x86_64-windows.zip"
+          $msi = "vexdesk-$version-x86_64-windows.msi"
           Compress-Archive -Path target\release\vexdesk.exe, LICENSE -DestinationPath $zip
-          gh release create $env:GITHUB_REF_NAME $zip --title "VexDesk $version" --generate-notes
+          wix build packaging\windows\vexdesk.wxs -arch x64 -d Version=$version -o $msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release create $env:GITHUB_REF_NAME $zip $msi --title "VexDesk $version" --generate-notes

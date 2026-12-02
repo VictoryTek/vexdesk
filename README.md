@@ -86,10 +86,18 @@ the tab, the Machines are kept in
 `%APPDATA%\VexDesk\config.toml` (the Linux viewer's format), and the log is
 `%LOCALAPPDATA%\VexDesk\vexdesk.log`.
 
-Pushing a tag `win-v<version>` (say `win-v0.1.0`) builds and
-publishes `vexdesk-<version>-x86_64-windows.zip`. These tags are the viewer's own and
-leave `Cargo.toml` and upstream's `v*` tags alone. To install and upgrade it
-with winget, run this in the checkout, in PowerShell:
+To install it, download `vexdesk-<version>-x86_64-windows.msi` from the
+[latest `win-v*` release](https://github.com/VictoryTek/vexdesk/releases) and
+run it. It installs for your user only, to `%LOCALAPPDATA%\Programs\VexDesk`,
+with no admin prompt, and adds Start menu and desktop shortcuts; uninstall it
+from Apps & Features (Settings, Apps). The MSI is not signed, so on first
+install SmartScreen warns of an unknown publisher: choose "More info", then
+"Run anyway".
+
+Pushing a tag `win-v<version>` (say `win-v0.1.0`) builds and publishes the
+MSI and `vexdesk-<version>-x86_64-windows.zip`. These tags are the viewer's own and
+leave `Cargo.toml` and upstream's `v*` tags alone. To install and upgrade the
+zip with winget instead, run this in the checkout, in PowerShell:
 
 ```
 winget settings --enable LocalManifestFiles    # once, in an elevated terminal

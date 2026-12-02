@@ -1,0 +1,55 @@
+<!--
+  The VexDesk MSI: a per-user install (no admin prompt) to
+  %LOCALAPPDATA%\Programs\VexDesk, with a Start menu shortcut, a desktop
+  shortcut and an Apps & Features entry. It is unsigned.
+
+  Built by .github/workflows/windows.yml on a win-v* tag, from the checkout's
+  root after a release build of vexdesk, with WiX 5:
+
+    wix build packaging/windows/vexdesk.wxs -arch x64 -d Version=0.1.0 -o vexdesk.msi
+
+  Version is the tag's, and must be numbers only (say 0.1.0).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="VexDesk" Manufacturer="VictoryTek" Version="$(Version)"
+           UpgradeCode="dd4fdbae-f7ca-4f91-9185-88f92ae456e3" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer VexDesk is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="vexdesk.ico" SourceFile="crates\vexdesk\assets\vexdesk.ico" />
+    <Property Id="ARPPRODUCTICON" Value="vexdesk.ico" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="VexDesk" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Files and shortcuts in the user's profile each need an HKCU value
+         as their component's key path (ICE38), and created folders a
+         RemoveFolder (ICE64). -->
+    <Component Directory="INSTALLFOLDER" Guid="2404b221-74a3-4de1-9827-7939bfbdcad1">
+      <File Source="target\release\vexdesk.exe" />
+      <File Source="LICENSE" />
+      <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      <RemoveFolder Id="RemoveLocalPrograms" Directory="LocalPrograms" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\VexDesk" Name="App" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component>
+        <Shortcut Id="StartMenuShortcut" Name="VexDesk" Description="Remote desktop viewer"
+                  Target="[INSTALLFOLDER]vexdesk.exe" WorkingDirectory="INSTALLFOLDER" Icon="vexdesk.ico" />
+        <RegistryValue Root="HKCU" Key="Software\VexDesk" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component>
+        <Shortcut Id="DesktopShortcut" Name="VexDesk" Description="Remote desktop viewer"
+                  Target="[INSTALLFOLDER]vexdesk.exe" WorkingDirectory="INSTALLFOLDER" Icon="vexdesk.ico" />
+        <RegistryValue Root="HKCU" Key="Software\VexDesk" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+  </Package>
+</Wix>
