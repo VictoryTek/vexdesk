@@ -117,7 +117,7 @@ pub enum ToWin {
         image: bool,
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
-    /// Report the clipboard as it is, once the session is up.
+    /// Report the clipboard as it is, once the tab is shown.
     Resync,
     /// Leave the clipboard clean and end the thread.
     Quit,

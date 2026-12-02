@@ -391,12 +391,13 @@ where
             }
         });
     }
-    // Whatever changed on the clipboard before the session was up is stale:
-    // ask for its state as it is now, if the tab is shown.
+    // Nothing is offered at connect, only copies made from now on. The
+    // Machine offers its own clipboard at session start, and an offer of
+    // ours would cross it: each side would take the other's, and the
+    // Machine's read of ours (Mutter reads a new selection at once) would
+    // be cut off, which it shows as a failed paste. So changes from before
+    // the session was up are dropped.
     while clip.events.try_recv().is_ok() {}
-    if shown {
-        bridge.resync();
-    }
     let mut clip_open = true;
     let mut shown_open = true;
     let mut cancel_open = true;
@@ -747,7 +748,6 @@ mod tests {
                 window.event().await,
                 UiEvent::Connected { headless: false }
             ));
-            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
 
             let frames = encode(320, 240, false, &grey(320, 240), 2);
             server.send_frame(1, true, &frames[0].main, &[]).await;
@@ -932,6 +932,40 @@ mod tests {
         });
     }
 
+    #[test]
+    fn connecting_offers_no_clipboard_and_takes_the_machines() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            // The Machine offers its clipboard at session start. The session
+            // made no offer of its own that this could cross, so nothing the
+            // Machine reads for it is cut off: the offer goes to Windows.
+            server
+                .send(ServerMsg::ClipboardOffer {
+                    serial: 1,
+                    mime_types: vec!["text/plain".into()],
+                    files: vec![],
+                })
+                .await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 1, .. }
+            ));
+            server.send(ServerMsg::Ping { t: 1 }).await;
+            assert!(matches!(server.recv().await, ClientMsg::Pong { t: 1 }));
+
+            // A copy made after connecting is offered.
+            window.copy(true);
+            assert!(offers_text(&server.recv().await));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
     /// What the clipboard thread is answered for a paste, waited for
     /// without blocking so the session runs meanwhile.
     async fn pasted(
@@ -979,7 +1013,6 @@ mod tests {
             assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
-            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
 
             // A file copied in Explorer is offered and served from disk.
             window.clipboard(FromWin::Local {
@@ -1147,7 +1180,6 @@ mod tests {
             assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
-            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
 
             let big = ClipboardFile {
                 path: name.clone(),
@@ -1233,7 +1265,6 @@ mod tests {
             assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
-            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
 
             let file = ClipboardFile {
                 path: "join.bin".into(),
