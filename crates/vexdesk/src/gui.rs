@@ -23,18 +23,16 @@ use crate::view::{self, Fit};
 /// The tab bar's height, in logical pixels. The picture goes below it.
 pub const TAB_BAR: f32 = 32.0;
 
-/// What the window shows: a tab bar, when there are tabs, over the body.
+/// What the window shows: the tab bar, with the address bar, over the body.
 pub struct Scene<'a> {
     /// Each tab's Machine, its state, and the paste it shows, if any.
     pub tabs: Vec<(&'a str, &'a Status, Option<&'a Progress>)>,
-    /// The tab on screen, or `None` for the start screen.
+    /// The tab on screen, if any.
     pub shown: Option<&'a str>,
     pub body: Body<'a>,
 }
 
 pub enum Body<'a> {
-    /// The address bar.
-    Start,
     /// The shown Machine's picture, filling this part of the window (window
     /// pixels).
     Picture(Fit),
@@ -53,7 +51,6 @@ pub enum Body<'a> {
 pub enum Action {
     /// Connect to this address, or show (and retry) its tab.
     Connect(String),
-    StartScreen,
     /// End this Machine's Session, keeping its tab.
     Stop(String),
     /// Remove this Machine's tab, which is not running.
@@ -74,6 +71,8 @@ pub struct Gui {
     video: HashMap<String, Video>,
     /// What is typed in the address bar.
     address: String,
+    /// The address bar had the keyboard focus in the last frame.
+    typing: bool,
     /// The modifier keys held now.
     modifiers: ModifiersState,
     /// When egui asked to be drawn again, if it did.
@@ -128,6 +127,7 @@ impl Gui {
             painter,
             video: HashMap::new(),
             address: String::new(),
+            typing: false,
             modifiers: ModifiersState::empty(),
             repaint_at: None,
         })
@@ -221,6 +221,12 @@ impl Gui {
         );
     }
 
+    /// Whether the address bar has the keyboard focus, so keys are typed
+    /// there and not sent to the remote.
+    pub fn typing(&self) -> bool {
+        self.typing
+    }
+
     /// Drop `machine`'s picture, when the session that sent it is over.
     pub fn clear_picture(&mut self, machine: &str) {
         if let (Some(video), Some(rs)) = (self.video.remove(machine), self.painter.render_state()) {
@@ -235,23 +241,21 @@ impl Gui {
         // Ctrl+V with no text field to take it must not read the clipboard:
         // that could fetch the remote's own offer.
         self.state
-            .set_clipboard_shortcuts(matches!(scene.body, Body::Start | Body::Password { .. }));
+            .set_clipboard_shortcuts(self.typing || matches!(scene.body, Body::Password { .. }));
         let input = self.state.take_egui_input(window);
         let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
-            if !scene.tabs.is_empty() {
-                let header = Palette::of(ui.visuals().dark_mode).header;
-                egui::Panel::top("tabs")
-                    .exact_size(TAB_BAR)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(header)
-                            .inner_margin(egui::Margin::symmetric(6, 0)),
-                    )
-                    .show(ui, |ui| tab_bar(ui, &scene, &mut action));
-            }
+            let header = Palette::of(ui.visuals().dark_mode).header;
+            egui::Panel::top("tabs")
+                .exact_size(TAB_BAR)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(header)
+                        .inner_margin(egui::Margin::symmetric(6, 0)),
+                )
+                .show(ui, |ui| tab_bar(ui, &scene, address, &mut action));
             match &mut scene.body {
                 Body::Picture(fit) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
@@ -290,13 +294,9 @@ impl Gui {
                         password_prompt(ui, prompt, *retry, typed, &mut action);
                     });
                 }
-                Body::Start => {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        start_screen(ui, address, &mut action);
-                    });
-                }
             }
         });
+        self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
         for command in std::mem::take(&mut out.platform_output.commands) {
             if let egui::OutputCommand::CopyText(text) = command {
                 self.state.set_clipboard_text(text);
@@ -351,8 +351,8 @@ fn clipboard_has_text() -> bool {
     true
 }
 
-/// A tab per Machine, then the + for the start screen.
-fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
+/// A tab per Machine, then the + or, in its place, the address bar.
+fn tab_bar(ui: &mut egui::Ui, scene: &Scene, address: &mut String, action: &mut Option<Action>) {
     // More tabs than fit scroll sideways, with the wheel or by dragging.
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
@@ -363,8 +363,12 @@ fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
                     paste_progress(ui, machine, p, action);
                 }
             }
-            if add_button(ui, scene.shown.is_none(), !remote_has_keys(scene)) {
-                *action = Some(Action::StartScreen);
+            let tabs = !scene.tabs.is_empty();
+            let focused = ui.memory(|m| m.has_focus(address_id()));
+            if address_bar_open(tabs, focused, address) {
+                address_bar(ui, tabs, false, address, action);
+            } else if add_button(ui, !remote_has_keys(scene)) {
+                address_bar(ui, tabs, true, address, action);
             }
         })
     });
@@ -460,10 +464,10 @@ fn remote_has_keys(scene: &Scene) -> bool {
         .any(|&(m, status, _)| scene.shown == Some(m) && matches!(status, Status::Connected))
 }
 
-/// The + as a flat button, tinted while the start screen shows. As on Linux,
-/// Tab reaches it and Enter or Space presses it, but only while no Session
-/// has the keys; then it takes clicks alone. True when it was pressed.
-fn add_button(ui: &mut egui::Ui, shown: bool, keyboard: bool) -> bool {
+/// The + as a flat button. As on Linux, Tab reaches it and Enter or Space
+/// presses it, but only while no Session has the keys; then it takes clicks
+/// alone. True when it was pressed.
+fn add_button(ui: &mut egui::Ui, keyboard: bool) -> bool {
     let p = Palette::of(ui.visuals().dark_mode);
     let sense = if keyboard {
         egui::Sense::click()
@@ -477,7 +481,7 @@ fn add_button(ui: &mut egui::Ui, shown: bool, keyboard: bool) -> bool {
         // turns Enter into a click.
         response.surrender_focus();
     }
-    let tint = if shown || response.is_pointer_button_down_on() {
+    let tint = if response.is_pointer_button_down_on() {
         0.14
     } else if response.hovered() {
         0.07
@@ -572,38 +576,85 @@ fn password_prompt(
     });
 }
 
-/// The address bar: Enter or Connect connects to what was typed.
-fn start_screen(ui: &mut egui::Ui, address: &mut String, action: &mut Option<Action>) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() / 3.0).max(0.0));
-        ui.heading("VexDesk");
-        ui.add_space(12.0);
-        ui.label("Connect to a Machine");
-        ui.add_space(8.0);
-        let mut connect = false;
-        ui.horizontal(|ui| {
-            // Centre the address bar and its button as one row.
-            let width = 320.0_f32.min(ui.available_width() - 90.0).max(120.0);
-            ui.add_space(((ui.available_width() - width - 90.0) / 2.0).max(0.0));
-            let field = ui.add(
-                egui::TextEdit::singleline(address)
-                    .hint_text("user@host")
-                    .desired_width(width),
-            );
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                connect = true;
-            }
-            if ui.memory(|m| m.focused().is_none()) {
-                field.request_focus();
-            }
-            if ui.button("Connect").clicked() {
-                connect = true;
-            }
-        });
-        if connect && !address.trim().is_empty() {
-            *action = Some(Action::Connect(std::mem::take(address).trim().to_owned()));
+/// The address bar's text field, whose focus says whether it is in use.
+fn address_id() -> egui::Id {
+    egui::Id::unique("address bar")
+}
+
+/// Whether the address bar shows in place of the +. As on Linux it is all
+/// there is with no tabs; otherwise it shows while in use: focused, or
+/// holding an address (a click on Connect takes the focus first).
+fn address_bar_open(tabs: bool, focused: bool, typed: &str) -> bool {
+    !tabs || focused || !typed.trim().is_empty()
+}
+
+/// The address bar: Enter or Connect connects to what was typed, or shows
+/// its tab when one is open. Escape empties it. `opened` is the frame the +
+/// was pressed, which hands it the focus.
+fn address_bar(
+    ui: &mut egui::Ui,
+    tabs: bool,
+    opened: bool,
+    address: &mut String,
+    action: &mut Option<Action>,
+) {
+    // Narrower in a narrow window, so Connect fits beside it.
+    let width = (ui.clip_rect().width() - 50.0).clamp(60.0, 240.0);
+    let field = ui.add(
+        egui::TextEdit::singleline(address)
+            .id(address_id())
+            .hint_text("user@host")
+            .desired_width(width)
+            // Its full width from the start, so the scroll below sees it.
+            .min_size(egui::vec2(width, 0.0)),
+    );
+    let mut connect = false;
+    let mut keep_focus = false;
+    if field.lost_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            address.clear();
+        } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            connect = true;
+            // As on Linux, Enter with nothing typed leaves the field as it is.
+            keep_focus = address.trim().is_empty();
         }
-    });
+    }
+    // With no tabs nothing else takes the keys, so the field keeps them.
+    if opened || keep_focus || (!tabs && ui.memory(|m| m.focused().is_none())) {
+        field.request_focus();
+    }
+    let button = connect_button(ui);
+    if opened {
+        ui.scroll_to_rect(field.rect.union(button.rect), None);
+    }
+    if button.clicked_by(egui::PointerButton::Primary) {
+        connect = true;
+    }
+    if connect && !address.trim().is_empty() {
+        *action = Some(Action::Connect(std::mem::take(address).trim().to_owned()));
+        field.surrender_focus();
+    }
+}
+
+/// The address bar's Connect, a flat arrow button as on Linux. It takes
+/// clicks alone, so the keyboard stays in the field.
+fn connect_button(ui: &mut egui::Ui) -> egui::Response {
+    let p = Palette::of(ui.visuals().dark_mode);
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::CLICK);
+    let response = response.on_hover_text("Connect");
+    let tint = if response.is_pointer_button_down_on() {
+        0.14
+    } else if response.hovered() {
+        0.07
+    } else {
+        0.0
+    };
+    if tint > 0.0 {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), alpha(p.fg, tint));
+    }
+    adwaita::paint_next(ui.painter(), rect.center(), p.fg);
+    response
 }
 
 #[cfg(test)]
@@ -621,7 +672,7 @@ mod tests {
         let scene = |shown| Scene {
             tabs: vec![("a", &up, None), ("b", &down, None)],
             shown,
-            body: Body::Start,
+            body: Body::Message(""),
         };
         assert!(remote_has_keys(&scene(Some("a"))));
         assert!(!remote_has_keys(&scene(Some("b"))));
@@ -644,7 +695,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(input, |ui| pressed = add_button(ui, false, keyboard));
+            let mut out = ctx.run_ui(input, |ui| pressed = add_button(ui, keyboard));
             out.textures_delta.clear();
         }
         pressed
@@ -663,6 +714,17 @@ mod tests {
             (false, F1),
             (false, Enter)
         ]));
+    }
+
+    #[test]
+    fn the_address_bar_is_open_with_no_tabs_or_while_in_use() {
+        // No tabs: always, even unfocused and empty.
+        assert!(address_bar_open(false, false, ""));
+        // With tabs: folded into the + until used.
+        assert!(!address_bar_open(true, false, ""));
+        assert!(!address_bar_open(true, false, "  "));
+        assert!(address_bar_open(true, true, ""));
+        assert!(address_bar_open(true, false, "me@box"));
     }
 
     #[test]

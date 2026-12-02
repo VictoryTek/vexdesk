@@ -1,7 +1,7 @@
 //! gliff for Windows: a window that shows a remote desktop served by
 //! `gliff-server` over ssh, and sends the mouse and keyboard back.
 //!
-//! It opens on a start screen with an address bar, or on the tab of the
+//! It opens with the address bar in the tab bar, or on the tab of the
 //! Machine named on the command line, and connects again the Machines open
 //! when it last closed. A launch while the app runs hands its Machine to
 //! the open window and exits (see `instance.rs`). The Machines model
@@ -71,7 +71,7 @@ const LAYOUT_POLL: Duration = Duration::from_millis(500);
     about = "Show a remote desktop served by gliff-server over ssh"
 )]
 struct Cli {
-    /// `user@host`, or an ssh config alias. Without it the start screen
+    /// `user@host`, or an ssh config alias. Without it the address bar
     /// shows.
     host: Option<String>,
     /// Path of `gliff-server` on the remote machine.
@@ -350,6 +350,11 @@ impl App {
         }
     }
 
+    /// Whether keys go to the address bar.
+    fn typing(&self) -> bool {
+        self.gui.as_ref().is_some_and(Gui::typing)
+    }
+
     /// A running Session is on screen, so the picture, pointer and keys are
     /// its.
     fn on_session(&self) -> bool {
@@ -369,11 +374,7 @@ impl App {
             return (0.0, (0, 0));
         };
         let size = w.inner_size();
-        let top = if self.machines.tabs().next().is_some() {
-            (f64::from(gui::TAB_BAR) * w.scale_factor()).round()
-        } else {
-            0.0
-        };
+        let top = (f64::from(gui::TAB_BAR) * w.scale_factor()).round();
         (top, (size.width, size.height.saturating_sub(top as u32)))
     }
 
@@ -639,7 +640,7 @@ impl App {
                     typed,
                 }
             }
-            (None, None) => Body::Start,
+            (None, None) => Body::Message("Not connected"),
             (None, Some(Status::Failed(message))) => Body::Message(message),
             (None, Some(Status::Reconnecting { attempt, reason })) => {
                 connecting = format!("{reason}\nReconnecting… (attempt {attempt})");
@@ -668,13 +669,16 @@ impl App {
             shown,
             body,
         };
+        let was_typing = gui.typing();
         let action = gui.paint(window, scene);
+        let typing = gui.typing();
+        // Keys typed in the address bar stay out of the remote.
+        if typing && !was_typing {
+            self.grab.set_active(false);
+            self.release_keys();
+        }
         match action {
             Some(Action::Connect(address)) => self.connect(&address),
-            Some(Action::StartScreen) => {
-                self.machines.show(None);
-                self.sync_shown();
-            }
             Some(Action::Stop(machine)) => self.stop(&machine),
             Some(Action::Forget(machine)) => self.forget(&machine),
             Some(Action::Answer) => self.answer(),
@@ -684,6 +688,9 @@ impl App {
                 }
             }
             None => {}
+        }
+        if was_typing && !typing {
+            self.grab_if_ready();
         }
     }
 
@@ -723,7 +730,7 @@ impl App {
     }
 
     /// The shown remote's cursor over the picture, the arrow anywhere else
-    /// (the tab bar, the start screen).
+    /// (the tab bar, a message).
     fn show_cursor_at(&self, p: Option<PhysicalPosition<f64>>) {
         let Some(w) = &self.window else {
             return;
@@ -747,10 +754,12 @@ impl App {
     }
 
     /// Start grabbing the keyboard if the shown Session is up, the user has
-    /// not given the keyboard back, and the window has the focus.
+    /// not given the keyboard back, the address bar is not in use, and the
+    /// window has the focus.
     fn grab_if_ready(&self) {
         if self.shown_session().is_some_and(|s| s.connected)
             && !self.released
+            && !self.typing()
             && self.window.as_ref().is_some_and(|w| w.has_focus())
         {
             self.grab.set_active(true);
@@ -1055,7 +1064,12 @@ impl ApplicationHandler<AppEvent> for App {
                     released = self.released,
                     "window key"
                 );
-                if is_synthetic || event.repeat || self.released || !self.on_session() {
+                if is_synthetic
+                    || event.repeat
+                    || self.released
+                    || self.typing()
+                    || !self.on_session()
+                {
                     return;
                 }
                 let PhysicalKey::Code(code) = event.physical_key else {
