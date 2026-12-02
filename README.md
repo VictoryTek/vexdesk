@@ -97,13 +97,16 @@ install SmartScreen warns of an unknown publisher: choose "More info", then
 Pushing a tag `win-v<version>` (say `win-v0.1.0`) builds and publishes the
 MSI and `vexdesk-<version>-x86_64-windows.zip`. These tags are the viewer's own and
 leave `Cargo.toml` and upstream's `v*` tags alone. To install and upgrade the
-zip with winget instead, run this in the checkout, in PowerShell:
+MSI with winget instead, run this in the checkout, in PowerShell:
 
 ```
 winget settings --enable LocalManifestFiles    # once, in an elevated terminal
 .\scripts\winget-install.ps1                   # the latest release; run again to upgrade
-vexdesk user@host
 ```
+
+SmartScreen warns as above each time winget runs the MSI. If an earlier
+version of the script installed the portable zip (the `vexdesk` command), the
+script uninstalls it first, so one copy is left.
 
 Or build it from source: `cargo run --release -p vexdesk -- user@host`.
 Not yet in the Windows viewer: non-US keyboard layouts.
