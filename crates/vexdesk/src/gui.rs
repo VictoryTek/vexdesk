@@ -13,6 +13,7 @@ use egui_wgpu::{RendererOptions, SurfaceConfig, WgpuConfiguration, WgpuSetup};
 use gliff_sw::BgraFrame;
 use gliff_transport::clipboard::progress::{describe, Progress};
 use winit::event::WindowEvent;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::Window;
 
 use crate::machines::Status;
@@ -75,6 +76,8 @@ pub struct Gui {
     /// The tab under the pointer in the last frame, which shows its Stop or
     /// Forget.
     hovered: Option<String>,
+    /// The modifier keys held now.
+    modifiers: ModifiersState,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -127,6 +130,7 @@ impl Gui {
             video: HashMap::new(),
             address: String::new(),
             hovered: None,
+            modifiers: ModifiersState::empty(),
             repaint_at: None,
         })
     }
@@ -138,6 +142,21 @@ impl Gui {
             if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
             {
                 self.painter.on_window_resized(ViewportId::ROOT, w, h);
+            }
+        }
+        if let WindowEvent::ModifiersChanged(mods) = event {
+            self.modifiers = mods.state();
+        }
+        // With no text on the clipboard egui-winit pastes a picture, and
+        // reading the remote's delayed picture would fetch it with the window
+        // stuck: a paste key then pastes nothing.
+        if let WindowEvent::KeyboardInput { event: key, .. } = event {
+            if key.state.is_pressed()
+                && self.state.clipboard_shortcuts()
+                && is_paste_key(&key.logical_key, key.physical_key, self.modifiers)
+                && !clipboard_has_text()
+            {
+                return false;
             }
         }
         self.state.on_window_event(window, event).repaint
@@ -211,10 +230,14 @@ impl Gui {
         }
     }
 
-    /// Draw `scene`, and say what the user clicked or typed. egui's
-    /// platform output (cursor, clipboard, IME) is not applied: the cursor is
-    /// the remote's and the clipboard is `clip.rs`'s.
+    /// Draw `scene`, and say what the user clicked or typed. Of egui's
+    /// platform output only a text field's copy is applied: the cursor is the
+    /// remote's, and off the text fields so are the clipboard keys.
     pub fn paint(&mut self, window: &Arc<Window>, mut scene: Scene) -> Option<Action> {
+        // Ctrl+V with no text field to take it must not read the clipboard:
+        // that could fetch the remote's own offer.
+        self.state
+            .set_clipboard_shortcuts(matches!(scene.body, Body::Start | Body::Password { .. }));
         let input = self.state.take_egui_input(window);
         let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
@@ -263,6 +286,11 @@ impl Gui {
                 }
             }
         });
+        for command in std::mem::take(&mut out.platform_output.commands) {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.state.set_clipboard_text(text);
+            }
+        }
         let primitives = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         self.painter.paint_and_update_textures(
             ViewportId::ROOT,
@@ -285,6 +313,31 @@ impl Gui {
         }
         action
     }
+}
+
+/// Whether a key pressed with `mods` is one egui-winit takes for paste
+/// (Ctrl+V on any layout, Shift+Insert, or the Paste key).
+fn is_paste_key(logical: &Key, physical: PhysicalKey, mods: ModifiersState) -> bool {
+    let v = matches!(logical, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+        || physical == PhysicalKey::Code(KeyCode::KeyV);
+    matches!(logical, Key::Named(NamedKey::Paste))
+        || (mods == ModifiersState::CONTROL && v)
+        || (mods.shift_key() && matches!(logical, Key::Named(NamedKey::Insert)))
+}
+
+/// Whether the clipboard has text, without asking its owner to render it.
+#[cfg(windows)]
+fn clipboard_has_text() -> bool {
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: format queries take no pointers.
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 }
+}
+
+/// Elsewhere egui's clipboard is its own and holds only text.
+#[cfg(not(windows))]
+fn clipboard_has_text() -> bool {
+    true
 }
 
 /// A tab per Machine, then the + for the start screen. A hovered tab shows
@@ -389,6 +442,8 @@ fn password_prompt(
         ui.horizontal(|ui| {
             let width = 320.0_f32.min(ui.available_width() - 90.0).max(120.0);
             ui.add_space(((ui.available_width() - width - 90.0) / 2.0).max(0.0));
+            // egui copies nothing out of a password, but Cut still deletes.
+            ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Cut)));
             let field = ui.add(
                 egui::TextEdit::singleline(typed)
                     .password(true)
@@ -442,4 +497,39 @@ fn start_screen(ui: &mut egui::Ui, address: &mut String, action: &mut Option<Act
             *action = Some(Action::Connect(std::mem::take(address).trim().to_owned()));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(c: &str) -> Key {
+        Key::Character(c.into())
+    }
+
+    #[test]
+    fn paste_keys() {
+        let v = PhysicalKey::Code(KeyCode::KeyV);
+        let other = PhysicalKey::Code(KeyCode::KeyK);
+        assert!(is_paste_key(&ch("v"), v, ModifiersState::CONTROL));
+        // A non-Latin layout: the key where V is.
+        assert!(is_paste_key(&ch("м"), v, ModifiersState::CONTROL));
+        assert!(is_paste_key(
+            &Key::Named(NamedKey::Insert),
+            other,
+            ModifiersState::SHIFT
+        ));
+        assert!(is_paste_key(
+            &Key::Named(NamedKey::Paste),
+            other,
+            ModifiersState::empty()
+        ));
+        assert!(!is_paste_key(&ch("v"), v, ModifiersState::empty()));
+        assert!(!is_paste_key(&ch("c"), other, ModifiersState::CONTROL));
+        assert!(!is_paste_key(
+            &Key::Named(NamedKey::Insert),
+            other,
+            ModifiersState::CONTROL
+        ));
+    }
 }
