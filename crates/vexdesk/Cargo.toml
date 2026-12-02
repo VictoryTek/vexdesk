@@ -48,6 +48,9 @@ default-features = false
 features = ["std", "parking_lot", "wgsl", "vulkan"]
 
 [target.'cfg(windows)'.dependencies]
+# The Windows clipboard (arboard) for the app's own text fields; elsewhere
+# egui keeps an in-app one.
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
