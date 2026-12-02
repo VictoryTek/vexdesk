@@ -1162,7 +1162,8 @@ mod tests {
             reply.send(Some(b"PNG bytes".to_vec())).unwrap();
             assert_eq!(served(&mut server, 4).await, b"PNG bytes");
 
-            // The remote's file is put on the clipboard, and a paste spools it.
+            // The remote's file is put on the clipboard with nothing fetched;
+            // a paste reads it as a stream.
             let b = ClipboardFile {
                 path: "b.txt".into(),
                 size: 3,
@@ -1172,7 +1173,7 @@ mod tests {
                 .send(ServerMsg::ClipboardOffer {
                     serial: 7,
                     mime_types: vec![],
-                    files: vec![b],
+                    files: vec![b.clone()],
                 })
                 .await;
             let files_only = Kinds {
@@ -1181,14 +1182,9 @@ mod tests {
             };
             assert!(matches!(
                 window.clipboard_request().await,
-                ToWin::Remote { serial: 7, kinds } if kinds == files_only
+                ToWin::Remote { serial: 7, kinds, files } if kinds == files_only && files == vec![b]
             ));
-            let (reply, answer) = std::sync::mpsc::channel();
-            window.clipboard(FromWin::Paste {
-                serial: 7,
-                kind: Kind::Files,
-                reply,
-            });
+            let chunks = open_stream(&window, 7, 0);
             let ClientMsg::ClipboardRequest {
                 id,
                 serial: 7,
@@ -1204,12 +1200,7 @@ mod tests {
                 done: true,
             };
             server.send_with_payloads(data, &[b"abc"]).await;
-            let Pasted::Files(paths) = pasted(&answer).await else {
-                panic!("not files");
-            };
-            assert_eq!(paths.len(), 1);
-            assert!(paths[0].ends_with("b.txt"));
-            assert_eq!(std::fs::read(&paths[0]).unwrap(), b"abc");
+            assert_eq!(streamed(chunks).await.as_deref(), Some(&b"abc"[..]));
 
             // The remote's picture is put on the clipboard and fetched when
             // pasted.
@@ -1226,7 +1217,7 @@ mod tests {
             };
             assert!(matches!(
                 window.clipboard_request().await,
-                ToWin::Remote { serial: 8, kinds } if kinds == image_only
+                ToWin::Remote { serial: 8, kinds, .. } if kinds == image_only
             ));
             let (reply, answer) = std::sync::mpsc::channel();
             window.clipboard(FromWin::Paste {
@@ -1258,12 +1249,103 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Read the remote's file `index` as Explorer reads a pasted stream.
+    fn open_stream(
+        window: &fake::FakeWindow,
+        serial: u32,
+        index: u32,
+    ) -> tokio::sync::mpsc::Receiver<Option<Bytes>> {
+        let (chunks, rx) = tokio::sync::mpsc::channel(8);
+        window.clipboard(crate::clip::FromWin::Stream {
+            serial,
+            index,
+            chunks,
+        });
+        rx
+    }
+
+    /// The whole of a stream, or `None` if it ended without its end marker.
+    async fn streamed(mut rx: tokio::sync::mpsc::Receiver<Option<Bytes>>) -> Option<Vec<u8>> {
+        let mut all = Vec::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the stream stalled")
+            {
+                Some(Some(chunk)) => all.extend_from_slice(&chunk),
+                Some(None) => return Some(all),
+                None => return None,
+            }
+        }
+    }
+
     #[test]
-    fn cancelling_a_paste_aborts_it_and_leaves_no_spool_files() {
-        use crate::clip::{FromWin, Kind};
+    fn a_stream_of_a_replaced_offer_or_a_folder_fails_at_once() {
+        use gliff_proto::ClipboardFile;
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            let folder = ClipboardFile {
+                path: "d".into(),
+                size: 0,
+                dir: true,
+            };
+            server
+                .send(ServerMsg::ClipboardOffer {
+                    serial: 2,
+                    mime_types: vec![],
+                    files: vec![folder],
+                })
+                .await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 2, .. }
+            ));
+            assert_eq!(streamed(open_stream(&window, 1, 0)).await, None);
+            assert_eq!(streamed(open_stream(&window, 2, 0)).await, None);
+            assert_eq!(streamed(open_stream(&window, 2, 5)).await, None);
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    #[test]
+    fn an_offer_with_unsafe_paths_puts_no_files_on_the_clipboard() {
+        use gliff_proto::ClipboardFile;
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            let bad = ClipboardFile {
+                path: "../evil".into(),
+                size: 1,
+                dir: false,
+            };
+            server
+                .send(ServerMsg::ClipboardOffer {
+                    serial: 2,
+                    mime_types: vec!["text/plain".into()],
+                    files: vec![bad],
+                })
+                .await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 2, kinds, .. } if kinds.text && !kinds.files
+            ));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    #[test]
+    fn cancelling_a_paste_aborts_its_stream() {
         use gliff_proto::ClipboardFile;
         use gliff_transport::clipboard::progress::State;
-        let name = format!("vexdesk-cancel-{}.bin", std::process::id());
         run_local(async {
             let (mut server, mut window, task) = fake::start(US);
             assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
@@ -1271,7 +1353,7 @@ mod tests {
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
 
             let big = ClipboardFile {
-                path: name.clone(),
+                path: "big.bin".into(),
                 size: 1 << 20,
                 dir: false,
             };
@@ -1286,12 +1368,7 @@ mod tests {
                 window.clipboard_request().await,
                 ToWin::Remote { serial: 3, .. }
             ));
-            let (reply, answer) = std::sync::mpsc::channel();
-            window.clipboard(FromWin::Paste {
-                serial: 3,
-                kind: Kind::Files,
-                reply,
-            });
+            let chunks = open_stream(&window, 3, 0);
             let ClientMsg::ClipboardRequest { id, .. } = server.recv().await else {
                 panic!("no request for the remote's file");
             };
@@ -1327,17 +1404,17 @@ mod tests {
                     break;
                 }
             }
-            // The paste is let go, and the partial file is gone.
+            // Explorer's read fails rather than ending the file short.
+            assert_eq!(streamed(chunks).await, None);
+            // The cancelled paste does not go on with another file.
+            assert_eq!(streamed(open_stream(&window, 3, 0)).await, None);
+            // A new paste, which reads the names first, fetches again.
+            window.clipboard(crate::clip::FromWin::Listed { serial: 3 });
+            let _again = open_stream(&window, 3, 0);
             assert!(matches!(
-                answer.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Disconnected)
+                server.recv().await,
+                ClientMsg::ClipboardRequest { serial: 3, .. }
             ));
-            let left = std::fs::read_dir(crate::clip::spool_base())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|d| d.path().join(&name).exists());
-            assert!(!left, "a spool file was left behind");
 
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");
@@ -1345,9 +1422,8 @@ mod tests {
     }
 
     #[test]
-    fn a_second_paste_joins_the_running_fetch_and_its_progress() {
-        use crate::clip::{FromWin, Kind, Pasted};
-        use gliff_proto::ClipboardFile;
+    fn the_streams_of_one_paste_share_one_job() {
+        use gliff_proto::{ClipboardFile, ClipboardItem};
         use gliff_transport::clipboard::progress::State;
         run_local(async {
             let (mut server, mut window, task) = fake::start(US);
@@ -1355,75 +1431,96 @@ mod tests {
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
 
-            let file = ClipboardFile {
-                path: "join.bin".into(),
-                size: 8,
-                dir: false,
-            };
+            let files = vec![
+                ClipboardFile {
+                    path: "d".into(),
+                    size: 0,
+                    dir: true,
+                },
+                ClipboardFile {
+                    path: "d/one".into(),
+                    size: 4,
+                    dir: false,
+                },
+                ClipboardFile {
+                    path: "d/two".into(),
+                    size: 4,
+                    dir: false,
+                },
+            ];
             server
                 .send(ServerMsg::ClipboardOffer {
                     serial: 4,
                     mime_types: vec![],
-                    files: vec![file],
+                    files,
                 })
                 .await;
             assert!(matches!(
                 window.clipboard_request().await,
                 ToWin::Remote { serial: 4, .. }
             ));
-            let paste = |window: &fake::FakeWindow| {
-                let (reply, answer) = std::sync::mpsc::channel();
-                window.clipboard(FromWin::Paste {
-                    serial: 4,
-                    kind: Kind::Files,
-                    reply,
-                });
-                answer
-            };
-            let first = paste(&window);
-            let ClientMsg::ClipboardRequest { id, .. } = server.recv().await else {
-                panic!("no request for the remote's file");
+            let first = open_stream(&window, 4, 1);
+            let ClientMsg::ClipboardRequest {
+                id,
+                item: ClipboardItem::File(1),
+                ..
+            } = server.recv().await
+            else {
+                panic!("no request for the first file");
             };
             let data = ServerMsg::ClipboardData {
                 id,
                 offset: 0,
-                data_len: 4,
+                data_len: 2,
                 done: false,
             };
-            server.send_with_payloads(data, &[b"half"]).await;
+            server.send_with_payloads(data, &[b"on"]).await;
             assert!(matches!(
                 server.recv().await,
                 ClientMsg::ClipboardAck { .. }
             ));
             let job = loop {
-                if let UiEvent::Transfer { id, .. } = window.event().await {
+                if let UiEvent::Transfer { id, progress } = window.event().await {
+                    assert_eq!(progress.total, Some(8));
                     break id;
                 }
             };
-
-            // Windows gave up waiting and the user pastes again.
-            let second = paste(&window);
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             let data = ServerMsg::ClipboardData {
                 id,
-                offset: 4,
+                offset: 2,
+                data_len: 2,
+                done: true,
+            };
+            server.send_with_payloads(data, &[b"e!"]).await;
+            assert_eq!(streamed(first).await.as_deref(), Some(&b"one!"[..]));
+
+            // Explorer opens the next file: the same job carries it.
+            let second = open_stream(&window, 4, 2);
+            let ClientMsg::ClipboardRequest {
+                id,
+                item: ClipboardItem::File(2),
+                ..
+            } = server.recv().await
+            else {
+                panic!("no request for the second file");
+            };
+            let data = ServerMsg::ClipboardData {
+                id,
+                offset: 0,
                 data_len: 4,
                 done: true,
             };
-            server.send_with_payloads(data, &[b"done"]).await;
-            let Pasted::Files(paths) = pasted(&first).await else {
-                panic!("not files");
-            };
-            assert_eq!(pasted(&second).await, Pasted::Files(paths.clone()));
-            assert_eq!(std::fs::read(&paths[0]).unwrap(), b"halfdone");
+            server.send_with_payloads(data, &[b"two!"]).await;
+            assert_eq!(streamed(second).await.as_deref(), Some(&b"two!"[..]));
 
-            // One fetch, one bar: every report is the first paste's job.
+            // One paste, one bar, done once every file is read.
             loop {
                 let UiEvent::Transfer { id, progress } = window.event().await else {
                     continue;
                 };
                 assert_eq!(id, job, "a second job was reported: {progress:?}");
                 if progress.state == State::Done {
+                    assert_eq!(progress.done, 8);
                     break;
                 }
             }
