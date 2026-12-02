@@ -491,8 +491,9 @@ impl App {
     }
 
     /// The Session `id`'s worker has ended by itself: its tab shows why,
-    /// and it is tried again in a while, until the retries are used up.
-    fn ended(&mut self, id: u64, reason: Option<String>) {
+    /// and it is tried again in a while, until the retries are used up. An
+    /// `incompatible` server is not tried again.
+    fn ended(&mut self, id: u64, reason: Option<String>, incompatible: bool) {
         let Some(at) = self.sessions.iter().position(|s| s.id == id) else {
             return;
         };
@@ -500,14 +501,20 @@ impl App {
         let machine = &session.machine;
         let reason_given = reason.is_some();
         let message = match reason {
+            // The server's words alone, as in the Linux Viewer.
+            Some(reason) if incompatible => reason,
             Some(reason) if session.connected => {
                 format!("The session with {machine} ended:\n{reason}")
             }
             Some(reason) => format!("Cannot connect to {machine}:\n{reason}"),
             None => format!("The session with {machine} ended."),
         };
-        tracing::error!("{message}");
-        self.machines.dropped(machine, message, Instant::now());
+        tracing::error!(machine, incompatible, "{message}");
+        if incompatible {
+            self.machines.incompatible(machine, message);
+        } else {
+            self.machines.dropped(machine, message, Instant::now());
+        }
         self.failed |= reason_given;
         // The worker has nothing left to do but finish; it is not waited for.
         self.drop_session(session, false);
@@ -947,7 +954,8 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 self.redraw_soon();
             }
-            UiEvent::Closed(reason) => self.ended(id, reason),
+            UiEvent::Closed(reason) => self.ended(id, reason, false),
+            UiEvent::Incompatible(reason) => self.ended(id, Some(reason), true),
         }
     }
 

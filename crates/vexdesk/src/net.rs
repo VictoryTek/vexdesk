@@ -84,7 +84,23 @@ pub enum UiEvent {
     },
     /// The worker ended, with the reason if it failed.
     Closed(Option<String>),
+    /// The worker ended on a server it cannot work with, with why: trying
+    /// again cannot help.
+    Incompatible(String),
 }
+
+/// The two ends cannot work together (another protocol version, or a
+/// server `Error` in the incompatible range), so reconnecting cannot help.
+#[derive(Debug)]
+struct Incompatible(String);
+
+impl std::fmt::Display for Incompatible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Incompatible {}
 
 /// Where the worker's events go: the window's event loop, or a test's channel.
 #[derive(Clone)]
@@ -221,12 +237,17 @@ pub fn spawn(
                 let _child = ssh.child;
                 match session(ssh.stdout, ssh.stdin, &ui, input, clip, layout).await {
                     Ok(()) => Ok(()),
+                    Err(e) if e.is::<Incompatible>() => Err(e),
                     // ssh's own words say why, when the connection is all
                     // the session saw end.
                     Err(e) => Err(anyhow::anyhow!(ssh.stderr.explain(format!("{e:#}")).await)),
                 }
             }));
-            ui.send(UiEvent::Closed(result.err().map(|e| format!("{e:#}"))));
+            ui.send(match result.map_err(|e| e.downcast::<Incompatible>()) {
+                Ok(()) => UiEvent::Closed(None),
+                Err(Ok(Incompatible(message))) => UiEvent::Incompatible(message),
+                Err(Err(e)) => UiEvent::Closed(Some(format!("{e:#}"))),
+            });
         })
 }
 
@@ -323,7 +344,8 @@ where
                     version, session, ..
                 } => {
                     if version != PROTOCOL_VERSION {
-                        bail!("{}", version_mismatch(PROTOCOL_VERSION, version));
+                        let why = version_mismatch(PROTOCOL_VERSION, version);
+                        return Err(Incompatible(why.into()).into());
                     }
                     headless = session.headless;
                     got_ack = true;
@@ -345,6 +367,9 @@ where
                         (view_width, view_height),
                     )?;
                     return Ok::<_, anyhow::Error>((cfg, headless));
+                }
+                ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
+                    return Err(Incompatible(message).into())
                 }
                 ServerMsg::Error { message, .. } => bail!("server: {message}"),
                 other => bail!("unexpected message before StreamConfig: {other:?}"),
@@ -566,7 +591,7 @@ where
             }
             ServerMsg::Error { code, message, .. } => {
                 if is_incompatible(code) {
-                    bail!("server: {message}");
+                    return Err(Incompatible(message).into());
                 }
                 bail!("server error {code}: {message}");
             }
@@ -825,6 +850,70 @@ mod tests {
 
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    /// The error a session ended with, which must say the server is
+    /// incompatible.
+    async fn incompatible(task: tokio::task::JoinHandle<Result<()>>) -> String {
+        let e = fake::ended(task).await.expect_err("the session must fail");
+        match e.downcast::<Incompatible>() {
+            Ok(Incompatible(message)) => message,
+            Err(e) => panic!("not an incompatible server: {e:#}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_ack_of_another_version_ends_as_incompatible() {
+        run_local(async {
+            let (mut server, _window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            let mut ack = fake::hello_ack(false);
+            let ServerMsg::HelloAck { version, .. } = &mut ack else {
+                unreachable!()
+            };
+            *version = PROTOCOL_VERSION + 1;
+            server.send(ack).await;
+            assert_eq!(incompatible(task).await, "Client version is too old");
+        });
+    }
+
+    #[test]
+    fn an_incompatible_server_error_ends_as_incompatible() {
+        run_local(async {
+            let (mut server, _window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_NO_CODEC, "no H.264"))
+                .await;
+            assert_eq!(incompatible(task).await, "no H.264");
+        });
+    }
+
+    #[test]
+    fn an_incompatible_server_error_after_connect_ends_as_incompatible() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_VERSION, "too old"))
+                .await;
+            assert_eq!(incompatible(task).await, "too old");
+        });
+    }
+
+    #[test]
+    fn another_server_error_is_not_incompatible() {
+        run_local(async {
+            let (mut server, _window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_SETUP, "no Hyprland"))
+                .await;
+            let e = fake::ended(task).await.expect_err("the session must fail");
+            assert!(!e.is::<Incompatible>(), "{e:#}");
         });
     }
 

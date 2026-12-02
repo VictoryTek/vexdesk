@@ -8,7 +8,8 @@
 //!
 //! A connection that drops (or never comes up) is tried again, as in the
 //! Linux Viewer, to bring the Session back:
-//! up to [`RETRY_LIMIT`] times, [`RETRY_DELAY`] apart.
+//! up to [`RETRY_LIMIT`] times, [`RETRY_DELAY`] apart. An incompatible
+//! server is not tried again.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -318,6 +319,21 @@ impl Machines {
         self.retry_at.insert(machine.to_owned(), now + RETRY_DELAY);
     }
 
+    /// `machine`'s server cannot work with this viewer, for `reason`:
+    /// trying again cannot help, so the tab shows `reason` alone at once, as
+    /// in the Linux Viewer, and a click tries again. A Session that was not running is
+    /// left alone.
+    pub fn incompatible(&mut self, machine: &str, reason: String) {
+        let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
+            return;
+        };
+        if !status.running() {
+            return;
+        }
+        *status = Status::Failed(reason);
+        self.retry_at.remove(machine);
+    }
+
     /// The reconnecting Machines whose wait is over at `now`: connect each
     /// again.
     pub fn due(&mut self, now: Instant) -> Vec<String> {
@@ -575,6 +591,27 @@ mod tests {
             m.status("ana@box"),
             Some(Status::Reconnecting { attempt: 1, .. })
         ));
+    }
+
+    #[test]
+    fn an_incompatible_server_gives_up_at_once_until_clicked() {
+        let mut m = Machines::load(None);
+        let now = Instant::now();
+        m.connect("ana@box");
+        m.incompatible("ana@box", "Server version is too old".into());
+        assert_eq!(
+            m.status("ana@box"),
+            Some(&Status::Failed("Server version is too old".into()))
+        );
+        assert_eq!(m.next_retry(), None);
+        assert!(m.due(now + RETRY_DELAY).is_empty());
+        // A click tries again.
+        assert_eq!(m.connect("ana@box"), Some("ana@box".to_owned()));
+        assert_eq!(m.status("ana@box"), Some(&Status::Connecting));
+        // A stopped Session is left alone.
+        m.stop("ana@box");
+        m.incompatible("ana@box", "too old".into());
+        assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
     }
 
     #[test]
