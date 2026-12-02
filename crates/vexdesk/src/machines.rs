@@ -320,8 +320,8 @@ impl Machines {
     }
 
     /// `machine`'s server cannot work with this viewer, for `reason`:
-    /// trying again cannot help, so the tab says so at once, as in the Linux
-    /// Viewer, and a click tries again. A Session that was not running is
+    /// trying again cannot help, so the tab shows `reason` alone at once, as
+    /// in the Linux Viewer, and a click tries again. A Session that was not running is
     /// left alone.
     pub fn incompatible(&mut self, machine: &str, reason: String) {
         let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
@@ -330,7 +330,7 @@ impl Machines {
         if !status.running() {
             return;
         }
-        *status = Status::Failed(format!("{reason}\nClick the tab to try again."));
+        *status = Status::Failed(reason);
         self.retry_at.remove(machine);
     }
 
@@ -601,9 +601,7 @@ mod tests {
         m.incompatible("ana@box", "Server version is too old".into());
         assert_eq!(
             m.status("ana@box"),
-            Some(&Status::Failed(
-                "Server version is too old\nClick the tab to try again.".into()
-            ))
+            Some(&Status::Failed("Server version is too old".into()))
         );
         assert_eq!(m.next_retry(), None);
         assert!(m.due(now + RETRY_DELAY).is_empty());

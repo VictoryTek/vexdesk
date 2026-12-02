@@ -501,13 +501,15 @@ impl App {
         let machine = &session.machine;
         let reason_given = reason.is_some();
         let message = match reason {
+            // The server's words alone, as in the Linux Viewer.
+            Some(reason) if incompatible => reason,
             Some(reason) if session.connected => {
                 format!("The session with {machine} ended:\n{reason}")
             }
             Some(reason) => format!("Cannot connect to {machine}:\n{reason}"),
             None => format!("The session with {machine} ended."),
         };
-        tracing::error!("{message}");
+        tracing::error!(machine, incompatible, "{message}");
         if incompatible {
             self.machines.incompatible(machine, message);
         } else {

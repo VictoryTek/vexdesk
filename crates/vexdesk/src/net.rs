@@ -369,7 +369,7 @@ where
                     return Ok::<_, anyhow::Error>((cfg, headless));
                 }
                 ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
-                    return Err(Incompatible(format!("server: {message}")).into())
+                    return Err(Incompatible(message).into())
                 }
                 ServerMsg::Error { message, .. } => bail!("server: {message}"),
                 other => bail!("unexpected message before StreamConfig: {other:?}"),
@@ -591,7 +591,7 @@ where
             }
             ServerMsg::Error { code, message, .. } => {
                 if is_incompatible(code) {
-                    return Err(Incompatible(format!("server: {message}")).into());
+                    return Err(Incompatible(message).into());
                 }
                 bail!("server error {code}: {message}");
             }
@@ -886,7 +886,7 @@ mod tests {
             server
                 .send(ServerMsg::error(gliff_proto::ERROR_NO_CODEC, "no H.264"))
                 .await;
-            assert_eq!(incompatible(task).await, "server: no H.264");
+            assert_eq!(incompatible(task).await, "no H.264");
         });
     }
 
@@ -900,7 +900,7 @@ mod tests {
             server
                 .send(ServerMsg::error(gliff_proto::ERROR_VERSION, "too old"))
                 .await;
-            assert_eq!(incompatible(task).await, "server: too old");
+            assert_eq!(incompatible(task).await, "too old");
         });
     }
 
