@@ -1,25 +1,29 @@
 <#
 .SYNOPSIS
-  Install or upgrade the gliff Windows viewer with winget, from a GitHub release.
+  Install or upgrade the VexDesk Windows viewer with winget, from a GitHub release.
 
 .DESCRIPTION
-  Downloads vexdesk-<version>-x86_64-windows.zip from the repo's win-v<version> release,
-  writes a winget manifest for it (a portable app, command: vexdesk) and
-  runs `winget install --manifest`. Run it again with a newer -Version to upgrade.
+  Downloads vexdesk-<version>-x86_64-windows.msi from the repo's win-v<version>
+  release, writes a winget manifest for it (type wix, per user) and runs
+  `winget install --manifest`. The MSI adds the Start menu and desktop
+  shortcuts. Run it again with a newer -Version to upgrade.
+
+  Earlier versions of this script installed the zip as a winget portable
+  package; that copy is uninstalled first, so only the MSI's is left.
 
   winget only installs from a local manifest after this is run once in an
   elevated terminal:  winget settings --enable LocalManifestFiles
 
 .EXAMPLE
   .\scripts\winget-install.ps1              # the latest release
-  .\scripts\winget-install.ps1 -Version 0.1.0
+  .\scripts\winget-install.ps1 -Version 0.2.0
 #>
 param(
     [string]$Version,
     [string]$Repo = 'VictoryTek/vexdesk',
-    # Hash this local zip instead of downloading the release's (for testing;
+    # Hash this local MSI instead of downloading the release's (for testing;
     # the manifest still names the release URL).
-    [string]$ZipFile,
+    [string]$MsiFile,
     # Write and validate the manifest, but do not install.
     [switch]$ManifestOnly
 )
@@ -30,8 +34,8 @@ if (-not $ManifestOnly -and -not $settings.adminSettings.LocalManifestFiles) {
     Write-Error "winget has local manifests turned off. In an ELEVATED terminal run: winget settings --enable LocalManifestFiles"
 }
 
-if (-not $Version -and $ZipFile) {
-    Write-Error "-ZipFile needs -Version"
+if (-not $Version -and $MsiFile) {
+    Write-Error "-MsiFile needs -Version"
 }
 if (-not $Version) {
     # The fork's viewer releases are tagged win-v<version>; its other releases
@@ -43,32 +47,35 @@ if (-not $Version) {
     }
     $Version = $latest.tag_name -replace '^win-v', ''
 }
-$zipName = "vexdesk-$Version-x86_64-windows.zip"
-$url = "https://github.com/$Repo/releases/download/win-v$Version/$zipName"
+$msiName = "vexdesk-$Version-x86_64-windows.msi"
+$url = "https://github.com/$Repo/releases/download/win-v$Version/$msiName"
 
+# winget reads every file in the manifest folder as a manifest, so the MSI
+# goes beside it, not in it.
 $work = Join-Path ([IO.Path]::GetTempPath()) "vexdesk-winget-$Version"
+$manifests = Join-Path $work 'manifest'
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $work | Out-Null
+New-Item -ItemType Directory $manifests | Out-Null
 
-if ($ZipFile) {
-    $zip = $ZipFile
+if ($MsiFile) {
+    $msi = $MsiFile
 } else {
-    $zip = Join-Path $work $zipName
+    $msi = Join-Path $work $msiName
     Write-Host "Downloading $url"
-    Invoke-WebRequest $url -OutFile $zip
+    Invoke-WebRequest $url -OutFile $msi
 }
-$sha = (Get-FileHash $zip -Algorithm SHA256).Hash
+$sha = (Get-FileHash $msi -Algorithm SHA256).Hash
 
 $id = 'VictoryTek.VexDesk'
 $schema = '1.6.0'
-Set-Content (Join-Path $work "$id.yaml") -Encoding utf8 @"
+Set-Content (Join-Path $manifests "$id.yaml") -Encoding utf8 @"
 PackageIdentifier: $id
 PackageVersion: $Version
 DefaultLocale: en-US
 ManifestType: version
 ManifestVersion: $schema
 "@
-Set-Content (Join-Path $work "$id.locale.en-US.yaml") -Encoding utf8 @"
+Set-Content (Join-Path $manifests "$id.locale.en-US.yaml") -Encoding utf8 @"
 PackageIdentifier: $id
 PackageVersion: $Version
 PackageLocale: en-US
@@ -80,14 +87,14 @@ Moniker: vexdesk
 ManifestType: defaultLocale
 ManifestVersion: $schema
 "@
-Set-Content (Join-Path $work "$id.installer.yaml") -Encoding utf8 @"
+# The UpgradeCode is the one in packaging/windows/vexdesk.wxs.
+Set-Content (Join-Path $manifests "$id.installer.yaml") -Encoding utf8 @"
 PackageIdentifier: $id
 PackageVersion: $Version
-InstallerType: zip
-NestedInstallerType: portable
-NestedInstallerFiles:
-- RelativeFilePath: vexdesk.exe
-  PortableCommandAlias: vexdesk
+InstallerType: wix
+Scope: user
+AppsAndFeaturesEntries:
+- UpgradeCode: '{DD4FDBAE-F7CA-4F91-9185-88F92AE456E3}'
 Installers:
 - Architecture: x64
   InstallerUrl: $url
@@ -97,10 +104,21 @@ ManifestVersion: $schema
 "@
 
 if ($ManifestOnly) {
-    winget validate --manifest $work
-    Write-Host "Manifest in $work"
+    winget validate --manifest $manifests
+    Write-Host "Manifest in $manifests"
     exit $LASTEXITCODE
 }
-winget install --manifest $work --accept-source-agreements
+
+# A portable install from an earlier version of this script.
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+Get-ChildItem $uninstall -ErrorAction SilentlyContinue | Where-Object {
+    $_.GetValue('WinGetPackageIdentifier') -eq $id -and $_.GetValue('WinGetInstallerType') -eq 'portable'
+} | ForEach-Object {
+    Write-Host "Removing the portable VexDesk winget installed earlier"
+    winget uninstall --product-code $_.PSChildName --silent --accept-source-agreements --disable-interactivity
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+winget install --manifest $manifests --accept-source-agreements --disable-interactivity
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "Installed. Open a new terminal and run: vexdesk user@host"
+Write-Host "Installed. Start VexDesk from the Start menu or the desktop."

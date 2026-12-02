@@ -3,8 +3,8 @@
 #
 # Every push and pull request lints and tests the viewer. Pushing a tag
 # win-v<version> (for example win-v0.1.0) also builds vexdesk.exe and
-# publishes it as a release: an MSI (packaging/windows/) and a zip, the one
-# scripts/winget-install.ps1 installs. These tags and versions are the fork's
+# publishes it as a release: an MSI (packaging/windows/), the one
+# scripts/winget-install.ps1 installs, and a zip. These tags and versions are the fork's
 # own: they do not touch the version in Cargo.toml or upstream's v* tags. The prefix must not start with "v":
 # upstream's release job in ci.yml runs for every tag matching v* and fails on
 # a tag that is not its version.
