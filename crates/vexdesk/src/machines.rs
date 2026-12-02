@@ -784,11 +784,7 @@ mod tests {
         m.set_status("ana@box", Status::Failed("gone".into()));
         // A later run reads it back, and keeps it when it saves again.
         let mut m = Machines::load(file.path());
-        assert_eq!(
-            m.shown(),
-            None,
-            "before the restore, no tab shows"
-        );
+        assert_eq!(m.shown(), None, "before the restore, no tab shows");
         m.connect("bo@box");
         m.set_status("bo@box", Status::Connected);
         assert_eq!(
