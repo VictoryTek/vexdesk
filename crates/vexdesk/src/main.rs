@@ -22,6 +22,7 @@ mod clip;
 mod cursor;
 mod grab;
 mod gui;
+mod icon;
 mod instance;
 mod keys;
 mod layout;
@@ -824,8 +825,18 @@ impl ApplicationHandler<AppEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes()
+        let icon = icon::window_icon();
+        let attributes = Window::default_attributes();
+        // On Windows the window icon is only the small one (title bar);
+        // the taskbar and Alt+Tab show the big one.
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attributes.with_taskbar_icon(icon.clone())
+        };
+        let attributes = attributes
             .with_title(self.title())
+            .with_window_icon(icon)
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),

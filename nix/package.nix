@@ -45,7 +45,8 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     install -Dm644 LICENSE "$out/share/licenses/gliff/LICENSE"
     install -Dm644 NOTICE "$out/share/licenses/gliff/NOTICE"
-    install -Dm644 pkgbuild/gliff.svg "$out/share/icons/hicolor/scalable/apps/gliff.svg"
+    # VexDesk's icon, under the name the viewer and its entry look up (gliff).
+    install -Dm644 crates/vexdesk/assets/vexdesk.svg "$out/share/icons/hicolor/scalable/apps/gliff.svg"
     install -Dm644 pkgbuild/gliff.desktop "$out/share/applications/gliff.desktop"
     # The entry is upstream's and names Hyprland only; this fork serves GNOME too.
     substituteInPlace "$out/share/applications/gliff.desktop" \
