@@ -363,8 +363,7 @@ fn tab_bar(ui: &mut egui::Ui, scene: &Scene, action: &mut Option<Action>) {
                     paste_progress(ui, machine, p, action);
                 }
             }
-            let add = add_button(ui, scene.shown.is_none()).on_hover_text("Connect to a Machine");
-            if add.clicked() {
+            if add_button(ui, scene.shown.is_none(), !remote_has_keys(scene)) {
                 *action = Some(Action::StartScreen);
             }
         })
@@ -452,10 +451,32 @@ fn machine_tab(
     }
 }
 
-/// The + as a flat button, tinted while the start screen shows.
-fn add_button(ui: &mut egui::Ui, shown: bool) -> egui::Response {
+/// Whether the shown tab's Session is up, so its keys go to the remote. The
+/// window hands them to egui as well.
+fn remote_has_keys(scene: &Scene) -> bool {
+    scene
+        .tabs
+        .iter()
+        .any(|&(m, status, _)| scene.shown == Some(m) && matches!(status, Status::Connected))
+}
+
+/// The + as a flat button, tinted while the start screen shows. As on Linux,
+/// Tab reaches it and Enter or Space presses it, but only while no Session
+/// has the keys; then it takes clicks alone. True when it was pressed.
+fn add_button(ui: &mut egui::Ui, shown: bool, keyboard: bool) -> bool {
     let p = Palette::of(ui.visuals().dark_mode);
-    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::CLICK);
+    let sense = if keyboard {
+        egui::Sense::click()
+    } else {
+        egui::Sense::CLICK
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), sense);
+    let response = response.on_hover_text("Connect to a Machine");
+    if !keyboard {
+        // egui keeps focus on a widget while it exists, and a focused widget
+        // turns Enter into a click.
+        response.surrender_focus();
+    }
     let tint = if shown || response.is_pointer_button_down_on() {
         0.14
     } else if response.hovered() {
@@ -467,8 +488,21 @@ fn add_button(ui: &mut egui::Ui, shown: bool) -> egui::Response {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(6), alpha(p.fg, tint));
     }
+    if response.has_focus() {
+        let ring = ui.visuals().selection.stroke;
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            ring,
+            egui::StrokeKind::Inside,
+        );
+    }
     adwaita::paint_plus(ui.painter(), rect.center(), p.fg);
-    response
+    if keyboard {
+        response.clicked()
+    } else {
+        response.clicked_by(egui::PointerButton::Primary)
+    }
 }
 
 /// A paste that takes a while: a bar, and Cancel to stop it.
@@ -578,6 +612,57 @@ mod tests {
 
     fn ch(c: &str) -> Key {
         Key::Character(c.into())
+    }
+
+    #[test]
+    fn only_a_connected_shown_tab_has_the_keys() {
+        let up = Status::Connected;
+        let down = Status::Connecting;
+        let scene = |shown| Scene {
+            tabs: vec![("a", &up, None), ("b", &down, None)],
+            shown,
+            body: Body::Start,
+        };
+        assert!(remote_has_keys(&scene(Some("a"))));
+        assert!(!remote_has_keys(&scene(Some("b"))));
+        assert!(!remote_has_keys(&scene(None)));
+    }
+
+    /// Run frames of a bare tab bar's + with `keyboard` set, pressing each
+    /// key in turn, and say whether the last frame pressed the +.
+    fn press_plus(frames: &[(bool, egui::Key)]) -> bool {
+        let ctx = egui::Context::default();
+        let mut pressed = false;
+        for &(keyboard, key) in frames {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| pressed = add_button(ui, false, keyboard));
+            out.textures_delta.clear();
+        }
+        pressed
+    }
+
+    #[test]
+    fn tab_and_enter_press_the_plus_only_without_a_session_on_the_keys() {
+        use egui::Key::{Enter, Tab, F1};
+        assert!(press_plus(&[(true, F1), (true, Tab), (true, Enter)]));
+        assert!(!press_plus(&[(false, F1), (false, Tab), (false, Enter)]));
+        // Focused before the Session came up: Enter now goes to the remote.
+        assert!(!press_plus(&[(true, F1), (true, Tab), (false, Enter)]));
+        assert!(!press_plus(&[
+            (true, F1),
+            (true, Tab),
+            (false, F1),
+            (false, Enter)
+        ]));
     }
 
     #[test]
