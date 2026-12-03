@@ -178,6 +178,7 @@ fn run() -> anyhow::Result<ExitCode> {
         gui: None,
         cursor: None,
         pressed: HashSet::new(),
+        kept: HashSet::new(),
         resize_due: None,
         usage: None,
         failed: false,
@@ -327,6 +328,9 @@ struct App {
     /// Keys the shown Session believes are down, released when focus is lost
     /// or another tab is shown.
     pressed: HashSet<u32>,
+    /// Buttons pressed off the picture (the tab bar, the paste box), whose
+    /// releases are the window's too.
+    kept: HashSet<u32>,
     resize_due: Option<Instant>,
     /// What the command line was missing, shown instead of everything else.
     usage: Option<String>,
@@ -1110,18 +1114,20 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::MouseInput { state, button, .. } => {
-                // Presses off the picture (the tab bar) are the window's;
-                // a release always goes, so no button stays down.
                 let pressed = state == ElementState::Pressed;
                 let remote = self.cursor.and_then(|p| self.to_remote(p));
-                if !self.on_session() || (pressed && remote.is_none()) {
+                if !self.on_session() {
+                    return;
+                }
+                let code = keys::evdev_button(button);
+                if !forward_button(&mut self.kept, code, pressed, remote.is_some()) {
                     return;
                 }
                 if pressed && self.released {
                     self.released = false;
                     self.grab_if_ready();
                 }
-                let Some(button) = keys::evdev_button(button) else {
+                let Some(button) = code else {
                     return;
                 };
                 // The pointer may not have moved since the window opened.
@@ -1254,5 +1260,43 @@ impl App {
                 stop,
             });
         }
+    }
+}
+
+/// Whether a press or release of `button` goes to the remote. Presses off
+/// the picture (the tab bar, the paste box) are the window's, and so are
+/// their releases; any other release goes, so no button stays down.
+fn forward_button(
+    kept: &mut HashSet<u32>,
+    button: Option<u32>,
+    pressed: bool,
+    on_picture: bool,
+) -> bool {
+    if pressed {
+        if let (false, Some(b)) = (on_picture, button) {
+            kept.insert(b);
+        }
+        on_picture
+    } else {
+        !button.is_some_and(|b| kept.remove(&b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_button_pressed_off_the_picture_keeps_its_release() {
+        let mut kept = HashSet::new();
+        const LEFT: Option<u32> = Some(0x110);
+        // Pressed on the paste box, released anywhere: neither goes.
+        assert!(!forward_button(&mut kept, LEFT, true, false));
+        assert!(!forward_button(&mut kept, LEFT, false, true));
+        // Pressed on the picture: both go, even if released off it.
+        assert!(forward_button(&mut kept, LEFT, true, true));
+        assert!(forward_button(&mut kept, LEFT, false, false));
+        // A release with no press seen still goes, so none stays down.
+        assert!(forward_button(&mut kept, LEFT, false, true));
     }
 }
