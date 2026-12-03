@@ -22,6 +22,12 @@ use crate::view::{self, Fit};
 
 /// The tab bar's height, in logical pixels. The picture goes below it.
 pub const TAB_BAR: f32 = 32.0;
+/// In fullscreen the pointer this close to the top brings the tab bar in,
+/// and this far below it takes it away, in logical pixels, as on Linux.
+const EDGE: f32 = 2.0;
+const LEAVE_MARGIN: f32 = 8.0;
+/// The tab bar's slide, in seconds: GTK's revealer.
+const SLIDE: f32 = 0.25;
 
 /// What the window shows: the tab bar, with the address bar, over the body.
 pub struct Scene<'a> {
@@ -31,6 +37,9 @@ pub struct Scene<'a> {
     pub shown: Option<&'a str>,
     /// The shown Machine's stats line, over its picture while stats are on.
     pub stats: Option<&'a str>,
+    /// The window is fullscreen: the tab bar hides and slides in over the
+    /// picture at the top edge.
+    pub fullscreen: bool,
     pub body: Body<'a>,
 }
 
@@ -67,6 +76,8 @@ pub enum Action {
         target: String,
         after: bool,
     },
+    /// Fullscreen on or off.
+    Fullscreen,
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -85,6 +96,8 @@ pub struct Gui {
     modifiers: ModifiersState,
     /// The stats toggle is on.
     show_stats: bool,
+    /// In fullscreen, the tab bar is slid in.
+    bar_shown: bool,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -140,6 +153,7 @@ impl Gui {
             typing: false,
             modifiers: ModifiersState::empty(),
             show_stats: false,
+            bar_shown: false,
             repaint_at: None,
         })
     }
@@ -238,6 +252,12 @@ impl Gui {
         self.typing
     }
 
+    /// Whether the fullscreen tab bar is slid in over the picture, so the
+    /// pointer there is the window's.
+    pub fn bar_shown(&self) -> bool {
+        self.bar_shown
+    }
+
     /// Drop `machine`'s picture, when the session that sent it is over.
     pub fn clear_picture(&mut self, machine: &str) {
         if let (Some(video), Some(rs)) = (self.video.remove(machine), self.painter.render_state()) {
@@ -257,26 +277,32 @@ impl Gui {
         let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
         let stats_on = &mut self.show_stats;
+        let full = scene.fullscreen;
+        let in_use = self.typing || !address.trim().is_empty();
+        let shown = &mut self.bar_shown;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             let header = Palette::of(ui.visuals().dark_mode).header;
-            egui::Panel::top("tabs")
-                .exact_size(TAB_BAR)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(header)
-                        .inner_margin(egui::Margin::symmetric(6, 0)),
-                )
-                .show(ui, |ui| {
-                    // The stats toggle at the right end, as on Linux; the
-                    // tabs take the rest.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        stats_toggle(ui, stats_on);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            tab_bar(ui, &scene, address, &mut action)
-                        });
+            let frame = egui::Frame::NONE
+                .fill(header)
+                .inner_margin(egui::Margin::symmetric(6, 0));
+            *shown = full
+                && bar_shown(
+                    *shown,
+                    ui.input(|i| i.pointer.hover_pos()).map(|p| p.y),
+                    in_use,
+                );
+            let slide =
+                ui.ctx()
+                    .animate_bool_with_time(egui::Id::unique("tab bar slide"), *shown, SLIDE);
+            if !full {
+                egui::Panel::top("tabs")
+                    .exact_size(TAB_BAR)
+                    .frame(frame)
+                    .show(ui, |ui| {
+                        bar_contents(ui, &scene, address, stats_on, &mut action)
                     });
-                });
+            }
             let stats = scene.stats.filter(|line| *stats_on && !line.is_empty());
             match &mut scene.body {
                 Body::Picture(fit) => {
@@ -319,6 +345,22 @@ impl Gui {
                         password_prompt(ui, prompt, *retry, typed, &mut action);
                     });
                 }
+            }
+            // In fullscreen the tab bar slides down over the picture.
+            if full && slide > 0.0 {
+                let width = ui.ctx().content_rect().width();
+                egui::Area::new(egui::Id::unique("fullscreen tabs"))
+                    .order(egui::Order::Foreground)
+                    .constrain(false)
+                    .fade_in(false)
+                    .fixed_pos(Pos2::new(0.0, (slide - 1.0) * TAB_BAR))
+                    .show(ui.ctx(), |ui| {
+                        frame.show(ui, |ui| {
+                            ui.set_width(width - 12.0);
+                            ui.set_height(TAB_BAR);
+                            bar_contents(ui, &scene, address, stats_on, &mut action);
+                        });
+                    });
             }
         });
         self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
@@ -374,6 +416,33 @@ fn clipboard_has_text() -> bool {
 #[cfg(not(windows))]
 fn clipboard_has_text() -> bool {
     true
+}
+
+/// The tab bar's contents: the toggles at the right end, as on Linux, and
+/// the tabs in the rest.
+fn bar_contents(
+    ui: &mut egui::Ui,
+    scene: &Scene,
+    address: &mut String,
+    stats_on: &mut bool,
+    action: &mut Option<Action>,
+) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if toggle(
+            ui,
+            scene.fullscreen,
+            "Fullscreen (F11)",
+            adwaita::paint_fullscreen,
+        ) {
+            *action = Some(Action::Fullscreen);
+        }
+        if toggle(ui, *stats_on, "Show stats", adwaita::paint_monitor) {
+            *stats_on = !*stats_on;
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            tab_bar(ui, scene, address, action)
+        });
+    });
 }
 
 /// A tab per Machine, then the + or, in its place, the address bar.
@@ -563,16 +632,19 @@ fn add_button(ui: &mut egui::Ui, keyboard: bool) -> bool {
     }
 }
 
-/// The stats toggle, a flat button as on Linux, shaded while on. It takes
-/// clicks alone, so keys stay with the remote.
-fn stats_toggle(ui: &mut egui::Ui, on: &mut bool) {
+/// A toggle in the tab bar (stats, fullscreen), a flat button with a drawn
+/// icon as on Linux, shaded while `on`. It takes clicks alone, so keys stay
+/// with the remote. True when clicked.
+fn toggle(
+    ui: &mut egui::Ui,
+    on: bool,
+    hint: &str,
+    icon: fn(&egui::Painter, Pos2, Color32),
+) -> bool {
     let p = Palette::of(ui.visuals().dark_mode);
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::CLICK);
-    let response = response.on_hover_text("Show stats");
-    if response.clicked_by(egui::PointerButton::Primary) {
-        *on = !*on;
-    }
-    let tint = if *on || response.is_pointer_button_down_on() {
+    let response = response.on_hover_text(hint);
+    let tint = if on || response.is_pointer_button_down_on() {
         0.14
     } else if response.hovered() {
         0.07
@@ -583,7 +655,8 @@ fn stats_toggle(ui: &mut egui::Ui, on: &mut bool) {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(6), alpha(p.fg, tint));
     }
-    adwaita::paint_monitor(ui.painter(), rect.center(), p.fg);
+    icon(ui.painter(), rect.center(), p.fg);
+    response.clicked_by(egui::PointerButton::Primary)
 }
 
 /// The stats line in the picture's top-left corner: white monospace on a
@@ -671,6 +744,19 @@ fn password_prompt(
             *action = Some(Action::Answer);
         }
     });
+}
+
+/// Whether the fullscreen tab bar is slid in, from whether it was, the
+/// pointer's height (none off the window) and whether the address bar is in
+/// use. As on Linux the top edge brings it in, and the pointer well below
+/// it or off the window takes it away, but not from a half-typed address.
+fn bar_shown(was: bool, pointer_y: Option<f32>, in_use: bool) -> bool {
+    match pointer_y {
+        Some(y) if y <= EDGE => true,
+        _ if !was || in_use => was,
+        Some(y) => y <= TAB_BAR + LEAVE_MARGIN,
+        None => false,
+    }
 }
 
 /// The address bar's text field, whose focus says whether it is in use.
@@ -770,6 +856,7 @@ mod tests {
             tabs: vec![("a", &up, None), ("b", &down, None)],
             shown,
             stats: None,
+            fullscreen: false,
             body: Body::Message(""),
         };
         assert!(remote_has_keys(&scene(Some("a"))));
@@ -823,6 +910,25 @@ mod tests {
         assert!(!address_bar_open(true, false, "  "));
         assert!(address_bar_open(true, true, ""));
         assert!(address_bar_open(true, false, "me@box"));
+    }
+
+    #[test]
+    fn the_fullscreen_tab_bar_slides_in_at_the_top_edge() {
+        // Hidden: only the top edge brings it in.
+        assert!(bar_shown(false, Some(0.0), false));
+        assert!(bar_shown(false, Some(2.0), false));
+        assert!(!bar_shown(false, Some(10.0), false));
+        assert!(!bar_shown(false, None, false));
+        // Shown: it stays while the pointer is on it or just below it.
+        assert!(bar_shown(true, Some(20.0), false));
+        assert!(bar_shown(true, Some(TAB_BAR + 8.0), false));
+        assert!(!bar_shown(true, Some(TAB_BAR + 9.0), false));
+        // Leaving the window takes it away.
+        assert!(!bar_shown(true, None, false));
+        // Not while the address bar is in use.
+        assert!(bar_shown(true, Some(500.0), true));
+        assert!(bar_shown(true, None, true));
+        assert!(!bar_shown(false, Some(500.0), true));
     }
 
     #[test]
