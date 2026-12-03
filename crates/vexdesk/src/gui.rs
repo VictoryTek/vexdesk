@@ -859,7 +859,7 @@ fn paste_overlay(ui: &egui::Ui, area: Rect, p: &Progress) -> (Rect, bool) {
     painter.rect_filled(trough, round, alpha(Color32::WHITE, 0.15));
     let accent = Palette::of(ui.visuals().dark_mode).accent_bg;
     let (from, to) = match p.percent() {
-        Some(percent) => (0.0, percent.min(100) as f32 / 100.0),
+        Some(percent) => (0.0, percent as f32 / 100.0),
         // No total: a block goes back and forth to show the paste is alive.
         None => {
             ui.ctx().request_repaint();
