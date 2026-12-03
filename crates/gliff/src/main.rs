@@ -662,7 +662,12 @@ fn running_inputs(sessions: &[Rc<Session>], no_clipboard: bool) -> Vec<OutSender
 }
 
 /// Who the local clipboard is offered to: only the shown session, so a host
-/// in a background tab cannot read what is copied while it is hidden.
+/// in a background tab cannot read what is copied while it is hidden, and
+/// only once it streams. The server offers its own clipboard at session
+/// start, and an offer of ours queued while connecting would cross it: each
+/// side would take the other's, and the server's read of ours (Mutter reads a
+/// new selection at once) would be cut off, which it shows as a failed
+/// paste. So the selection held at connect is not offered, only later copies.
 fn local_offer_targets(
     sessions: &[Rc<Session>],
     active: Option<&Rc<Session>>,
@@ -673,7 +678,7 @@ fn local_offer_targets(
     }
     sessions
         .iter()
-        .filter(|s| active.is_some_and(|a| Rc::ptr_eq(a, s)))
+        .filter(|s| active.is_some_and(|a| Rc::ptr_eq(a, s)) && s.connected.get())
         .filter_map(|s| s.input_tx.borrow().clone())
         .collect()
 }
@@ -2245,10 +2250,12 @@ mod tests {
 
     type Input = tokio::sync::mpsc::UnboundedReceiver<clipboard::ToWorker>;
 
+    /// A streaming session and what its worker is sent.
     fn session_with_input() -> (Rc<Session>, Input) {
         let s = Rc::new(Session::new(Endpoint::Tcp("127.0.0.1:9070".into())));
         let (tx, rx) = unbounded_channel();
         *s.input_tx.borrow_mut() = Some(tx);
+        s.connected.set(true);
         (s, rx)
     }
 
@@ -2433,6 +2440,28 @@ mod tests {
         assert_eq!(queued(&mut b_rx), withdrawn());
     }
 
+    #[test]
+    fn a_session_is_offered_only_copies_made_once_it_streams() {
+        let (s, mut rx) = session_with_input();
+        s.connected.set(false);
+        let tabs = Tabs::new(vec![s.clone()], false);
+
+        // Opening the tab shows the session while it connects: the reoffer
+        // of the current selection, and a copy made meanwhile, are dropped
+        // (see `local_offer_targets`).
+        tabs.show(&s);
+        let reoffer = tabs.watch.generation();
+        tabs.watch
+            .finish(reoffer, vec!["text/plain".into()], Default::default());
+        tabs.copy("image/png");
+        assert_eq!(queued(&mut rx), [Queued::Revoke]);
+
+        // A copy made once it streams is offered.
+        s.connected.set(true);
+        let gen = tabs.copy("text/plain");
+        assert_eq!(queued(&mut rx), [Queued::Revoke, text(gen)]);
+    }
+
     /// Documents the order a switch queues: the withdrawal, then the new
     /// offer. It does not guard it: the new offer is always sent from a
     /// task after the clipboard is read, whatever order the calls are in.
@@ -2442,6 +2471,7 @@ mod tests {
         let (a, mut rx) = session_with_input();
         let b = Rc::new(Session::new(Endpoint::Tcp("127.0.0.1:9071".into())));
         *b.input_tx.borrow_mut() = a.input_tx.borrow().clone();
+        b.connected.set(true);
         let tabs = Tabs::new(vec![a.clone(), b.clone()], false);
         tabs.show(&a);
         tabs.show(&b);
