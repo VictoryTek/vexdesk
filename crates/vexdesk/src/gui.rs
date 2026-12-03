@@ -110,27 +110,25 @@ pub struct Gui {
     pub repaint_at: Option<Instant>,
 }
 
-/// A note for the user at the bottom of the picture, and when it first
-/// showed there.
+/// A note for the user at the bottom of the picture, and when it was given.
 struct Hint {
     text: String,
-    since: Option<Instant>,
+    since: Instant,
 }
 
-/// Show `text` in place of any older hint, whose time then no longer counts.
-fn show_hint(slot: &mut Option<Hint>, text: &str) {
+/// Show `text` from `now` in place of any older hint, whose time then no
+/// longer counts.
+fn show_hint(slot: &mut Option<Hint>, text: &str, now: Instant) {
     *slot = Some(Hint {
         text: text.to_owned(),
-        since: None,
+        since: now,
     });
 }
 
-/// The hint to draw over the picture at `now`, and how long it has left: its
-/// time starts the first time it is drawn, so a hint given before the first
-/// picture still shows in full. One whose time is up is gone.
+/// The hint showing at `now`, and how long it has left. One whose time is up
+/// is gone.
 fn hint_at(slot: &mut Option<Hint>, now: Instant) -> Option<(&str, Duration)> {
-    let hint = slot.as_mut()?;
-    let since = *hint.since.get_or_insert(now);
+    let since = slot.as_ref()?.since;
     match (since + HINT_FOR).checked_duration_since(now) {
         Some(left) if !left.is_zero() => Some((&slot.as_ref()?.text, left)),
         _ => {
@@ -206,7 +204,7 @@ impl Gui {
     /// Show `text` at the bottom of the picture for a few seconds, in place
     /// of any hint showing.
     pub fn show_hint(&mut self, text: &str) {
-        show_hint(&mut self.hint, text);
+        show_hint(&mut self.hint, text, Instant::now());
     }
 
     /// Let egui see a window event (size, scale, theme, focus, pointer).
@@ -332,10 +330,7 @@ impl Gui {
         // As on Linux, in use means focused.
         let in_use = self.typing;
         let shown = &mut self.bar_shown;
-        let hint = match scene.body {
-            Body::Picture(_) if video.is_some() => hint_at(&mut self.hint, Instant::now()),
-            _ => None,
-        };
+        let hint = hint_at(&mut self.hint, Instant::now());
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             let header = Palette::of(ui.visuals().dark_mode).header;
@@ -361,10 +356,12 @@ impl Gui {
                     });
             }
             let stats = scene.stats.filter(|line| *stats_on && !line.is_empty());
-            match &mut scene.body {
+            // Where the hint goes: over the picture, or the message in its
+            // place, as on Linux.
+            let hint_area = match &mut scene.body {
                 Body::Picture(fit) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
-                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         if let Some(id) = video {
                             let fit = view::snap(fit);
                             let ppp = f64::from(ui.ctx().pixels_per_point());
@@ -378,30 +375,22 @@ impl Gui {
                         if let Some(line) = stats {
                             stats_overlay(ui, line);
                         }
-                        if let Some((text, left)) = hint {
-                            hint_toast(ui, text, hint_opacity(left));
-                            // Drawn again for each step of the fade, else
-                            // when it begins.
-                            if left > HINT_FADE {
-                                ui.ctx().request_repaint_after(left - HINT_FADE);
-                            } else {
-                                ui.ctx().request_repaint();
-                            }
-                        }
                     });
+                    Some(panel.response.rect)
                 }
                 Body::Message(text) => {
                     // As on Linux: dim white over the black where the picture goes.
                     let frame = egui::Frame::NONE
                         .fill(Color32::BLACK)
                         .inner_margin(egui::Margin::same(24));
-                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         let size = ui.style().text_styles[&egui::TextStyle::Body].size * 1.15;
                         let text = egui::RichText::new(*text)
                             .size(size)
                             .color(Color32::from_white_alpha(179));
                         ui.centered_and_justified(|ui| ui.label(text));
                     });
+                    Some(panel.response.rect)
                 }
                 Body::Password {
                     prompt,
@@ -411,7 +400,11 @@ impl Gui {
                     egui::CentralPanel::default().show(ui, |ui| {
                         password_prompt(ui, prompt, *retry, typed, &mut action);
                     });
+                    None
                 }
+            };
+            if let (Some(area), Some((text, left))) = (hint_area, hint) {
+                hint_toast(ui, area, text, left);
             }
             if full && slide > 0.0 {
                 overlay_bar(ui, slide, frame, |ui| {
@@ -761,9 +754,16 @@ fn stats_overlay(ui: &egui::Ui, line: &str) {
     painter.galley(at + egui::vec2(6.0, 6.0), galley, Color32::WHITE);
 }
 
-/// A hint as on Linux: white text on a dark pill at the bottom center of the
-/// picture.
-fn hint_toast(ui: &egui::Ui, text: &str, opacity: f32) {
+/// A hint with `left` to go, as on Linux: white text on a dark pill at the
+/// bottom center of `area`, over the picture.
+fn hint_toast(ui: &egui::Ui, area: Rect, text: &str, left: Duration) {
+    // Drawn again for each step of the fade, else when it begins.
+    if left > HINT_FADE {
+        ui.ctx().request_repaint_after(left - HINT_FADE);
+    } else {
+        ui.ctx().request_repaint();
+    }
+    let opacity = hint_opacity(left);
     let size = ui.style().text_styles[&egui::TextStyle::Body].size;
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
@@ -771,7 +771,6 @@ fn hint_toast(ui: &egui::Ui, text: &str, opacity: f32) {
         Color32::WHITE.gamma_multiply(opacity),
     );
     let pad = egui::vec2(14.0, 6.0);
-    let area = ui.max_rect();
     let rect = Rect::from_center_size(
         Pos2::new(
             area.center().x,
@@ -779,7 +778,11 @@ fn hint_toast(ui: &egui::Ui, text: &str, opacity: f32) {
         ),
         galley.size() + pad * 2.0,
     );
-    let painter = ui.painter();
+    // Above the body's panel, below the fullscreen tab bar.
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::unique("hint"),
+    ));
     painter.rect_filled(
         rect,
         egui::CornerRadius::same(u8::MAX),
@@ -961,10 +964,10 @@ mod tests {
     fn a_newer_hint_wins_over_the_older_ones_timer() {
         let t0 = Instant::now();
         let mut hint = None;
-        show_hint(&mut hint, "first");
+        show_hint(&mut hint, "first", t0);
         assert_eq!(hint_at(&mut hint, t0), Some(("first", HINT_FOR)));
         let later = t0 + HINT_FOR - HINT_FADE / 2;
-        show_hint(&mut hint, "second");
+        show_hint(&mut hint, "second", later);
         assert_eq!(hint_at(&mut hint, later), Some(("second", HINT_FOR)));
         // The first one's fade and end do not touch the second.
         let (text, left) = hint_at(&mut hint, t0 + HINT_FOR).expect("shown");
@@ -973,15 +976,6 @@ mod tests {
         assert!(hint_opacity(left) > 0.0 && hint_opacity(left) < 1.0);
         assert_eq!(hint_at(&mut hint, later + HINT_FOR), None);
         assert!(hint.is_none());
-    }
-
-    #[test]
-    fn a_hint_given_before_the_picture_shows_in_full_once_drawn() {
-        let t0 = Instant::now();
-        let mut hint = None;
-        show_hint(&mut hint, "captured");
-        let drawn = t0 + Duration::from_secs(10);
-        assert_eq!(hint_at(&mut hint, drawn), Some(("captured", HINT_FOR)));
     }
 
     #[test]
