@@ -44,7 +44,7 @@ use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
 use gliff_transport::clipboard::progress::{Progress, State};
 use gliff_transport::SshTarget;
-use grab::Grab;
+use grab::{Grab, Hotkey};
 use gui::{Action, Body, Gui, Scene};
 use machines::{Machines, Status};
 use net::{CursorSlot, Geometry, Slot, Stats, Ui, UiEvent};
@@ -54,8 +54,8 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
-use winit::window::{CursorIcon, CustomCursor, Window, WindowId};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 /// A scroll wheel notch is this many logical pixels, as in the GTK viewer.
 const LINE_PX: f64 = 15.0;
@@ -150,8 +150,11 @@ fn run() -> anyhow::Result<ExitCode> {
     event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let grab = {
         let proxy = event_loop.create_proxy();
-        Grab::install(move || {
-            let _ = proxy.send_event(AppEvent::GrabReleased);
+        Grab::install(move |hotkey| {
+            let _ = proxy.send_event(match hotkey {
+                Hotkey::Release => AppEvent::GrabReleased,
+                Hotkey::Fullscreen => AppEvent::ToggleFullscreen,
+            });
         })
     };
     if let Some(listener) = listener {
@@ -246,6 +249,8 @@ enum AppEvent {
     Session(u64, UiEvent),
     /// The release hotkey was pressed: the keyboard is Windows' again.
     GrabReleased,
+    /// F11 was pressed under the grab.
+    ToggleFullscreen,
     /// A later launch, with the address it named: show that Machine's tab
     /// and come to the front.
     Open(Option<String>),
@@ -371,15 +376,51 @@ impl App {
         }
     }
 
-    /// Where the picture may go: the window below the tab bar, as its top
-    /// edge and its size, in window pixels.
+    /// The window is fullscreen, however it got there or left.
+    fn fullscreen(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.fullscreen().is_some())
+    }
+
+    /// Fullscreen on or off, from the toggle or F11.
+    fn toggle_fullscreen(&self) {
+        if let Some(w) = &self.window {
+            let full = (!self.fullscreen()).then_some(Fullscreen::Borderless(None));
+            w.set_fullscreen(full);
+        }
+    }
+
+    /// The tab bar's height in window pixels.
+    fn tab_bar_px(&self) -> f64 {
+        self.window.as_ref().map_or(0.0, |w| {
+            (f64::from(gui::TAB_BAR) * w.scale_factor()).round()
+        })
+    }
+
+    /// Where the picture may go, as its top edge and its size, in window
+    /// pixels: below the tab bar, or in fullscreen the whole window.
     fn picture_area(&self) -> (f64, (u32, u32)) {
         let Some(w) = &self.window else {
             return (0.0, (0, 0));
         };
         let size = w.inner_size();
-        let top = (f64::from(gui::TAB_BAR) * w.scale_factor()).round();
+        let top = if self.fullscreen() {
+            0.0
+        } else {
+            self.tab_bar_px()
+        };
         (top, (size.width, size.height.saturating_sub(top as u32)))
+    }
+
+    /// How far down the tab bar covers the window, in window pixels: in
+    /// fullscreen only while it is slid in.
+    fn tab_bar_bottom(&self) -> f64 {
+        if !self.fullscreen() || self.gui.as_ref().is_some_and(Gui::bar_shown) {
+            self.tab_bar_px()
+        } else {
+            0.0
+        }
     }
 
     /// Where the shown picture sits in the window, once one says how the
@@ -395,7 +436,7 @@ impl App {
     /// The window point as a remote pointer position, or `None` when the
     /// picture is not under it.
     fn to_remote(&self, p: PhysicalPosition<f64>) -> Option<(f64, f64)> {
-        if p.y < self.picture_area().0 {
+        if p.y < self.tab_bar_bottom() {
             return None;
         }
         let g = self.shown_session()?.geometry?;
@@ -620,6 +661,7 @@ impl App {
 
     fn redraw(&mut self) {
         let fit = self.fit();
+        let fullscreen = self.fullscreen();
         // The shown Session's stats line, with the size of its picture.
         let stats = self.shown_session().map(|s| match &s.stats {
             Some(stats) => stats.line(s.geometry),
@@ -679,11 +721,17 @@ impl App {
                 .collect(),
             shown,
             stats: stats.as_deref(),
+            fullscreen,
             body,
         };
         let was_typing = gui.typing();
+        let bar_was_shown = gui.bar_shown();
         let action = gui.paint(window, scene);
         let typing = gui.typing();
+        // The tab bar slid in or out under a pointer that has not moved.
+        if gui.bar_shown() != bar_was_shown {
+            self.show_cursor_at(self.cursor);
+        }
         // Keys typed in the address bar stay out of the remote.
         if typing && !was_typing {
             self.grab.set_active(false);
@@ -694,6 +742,7 @@ impl App {
             Some(Action::Stop(machine)) => self.stop(&machine),
             Some(Action::Forget(machine)) => self.forget(&machine),
             Some(Action::Answer) => self.answer(),
+            Some(Action::Fullscreen) => self.toggle_fullscreen(),
             Some(Action::Move {
                 machine,
                 target,
@@ -907,6 +956,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.release_keys();
                 return;
             }
+            AppEvent::ToggleFullscreen => {
+                self.toggle_fullscreen();
+                return;
+            }
             AppEvent::Open(address) => {
                 if let Some(address) = address {
                     self.connect(&address);
@@ -1078,6 +1131,14 @@ impl ApplicationHandler<AppEvent> for App {
                 is_synthetic,
                 ..
             } => {
+                // F11 is the fullscreen toggle and never the remote's. Under
+                // the grab the hook takes it instead.
+                if event.physical_key == PhysicalKey::Code(KeyCode::F11) {
+                    if event.state == ElementState::Pressed && !event.repeat && !is_synthetic {
+                        self.toggle_fullscreen();
+                    }
+                    return;
+                }
                 // Before the Session is up, keys are typed in the tab (a
                 // password), not sent or logged.
                 if !self.shown_session().is_some_and(|s| s.connected) {

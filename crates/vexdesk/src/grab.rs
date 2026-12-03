@@ -2,7 +2,8 @@
 //! window sees them, so while the viewer has focus a low-level keyboard hook
 //! swallows every key and sends it to the remote machine instead.
 //! Shift+Escape gives the keyboard back to Windows until the window is
-//! clicked, as in the GTK viewer; losing focus gives it back too.
+//! clicked, as in the GTK viewer; losing focus gives it back too. F11 is
+//! kept from the remote and toggles fullscreen.
 //!
 //! The hook runs on its own thread. [`Filter`] holds the decisions and has
 //! no Windows in it, so they are tested here; the hook itself is a thin
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 const KEY_ESC: u32 = 1;
 const KEY_LEFTSHIFT: u32 = 42;
 const KEY_RIGHTSHIFT: u32 = 54;
+const KEY_F11: u32 = 87;
 
 /// The evdev `KEY_*` code for a Windows scan code (set 1), and whether it
 /// came with the `E0` prefix. The first 0x58 codes agree with evdev; the
@@ -64,6 +66,18 @@ pub enum Action {
     Forward { keycode: u32, pressed: bool },
     /// The release hotkey: the grab is over.
     Release,
+    /// F11, the fullscreen toggle: kept from the remote and from Windows.
+    Fullscreen,
+}
+
+/// A key the grab keeps for the window, which [`Grab::install`]'s callback
+/// is told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hotkey {
+    /// Shift+Escape: the keyboard is Windows' again.
+    Release,
+    /// F11: fullscreen on or off.
+    Fullscreen,
 }
 
 #[derive(Default)]
@@ -74,6 +88,9 @@ pub struct Filter {
     /// Shift keys physically down, whether or not the grab is on or sent
     /// them: the release hotkey follows the keyboard, not the remote.
     shift: BTreeSet<u32>,
+    /// F11 is down and its press was taken, so its repeats and release are
+    /// too.
+    f11: bool,
 }
 
 impl Filter {
@@ -110,6 +127,22 @@ impl Filter {
                 self.shift.remove(&keycode);
             }
         }
+        if keycode == KEY_F11 {
+            if !pressed {
+                return if std::mem::take(&mut self.f11) {
+                    Action::Swallow
+                } else {
+                    Action::Pass
+                };
+            }
+            if self.active {
+                return if std::mem::replace(&mut self.f11, true) {
+                    Action::Swallow
+                } else {
+                    Action::Fullscreen
+                };
+            }
+        }
         if !self.active {
             return Action::Pass;
         }
@@ -131,7 +164,7 @@ impl Filter {
 struct Shared {
     filter: Filter,
     tx: Option<UnboundedSender<ClientMsg>>,
-    on_release: Box<dyn Fn() + Send>,
+    on_hotkey: Box<dyn Fn(Hotkey) + Send>,
 }
 
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
@@ -169,7 +202,11 @@ fn handle(scancode: u32, extended: bool, pressed: bool, injected: bool) -> bool 
             for keycode in s.filter.set_active(false) {
                 s.send_key(keycode, false);
             }
-            (s.on_release)();
+            (s.on_hotkey)(Hotkey::Release);
+            true
+        }
+        Action::Fullscreen => {
+            (s.on_hotkey)(Hotkey::Fullscreen);
             true
         }
     }
@@ -181,13 +218,13 @@ pub struct Grab;
 
 impl Grab {
     /// Install the hook, with no Session to send keys to yet (see
-    /// [`Grab::set_input`]). `on_release` is called, from the hook thread,
-    /// when the user presses the release hotkey.
-    pub fn install(on_release: impl Fn() + Send + 'static) -> Self {
+    /// [`Grab::set_input`]). `on_hotkey` is called, from the hook thread,
+    /// when the user presses the release hotkey or F11 under the grab.
+    pub fn install(on_hotkey: impl Fn(Hotkey) + Send + 'static) -> Self {
         let shared = Mutex::new(Shared {
             filter: Filter::default(),
             tx: None,
-            on_release: Box::new(on_release),
+            on_hotkey: Box::new(on_hotkey),
         });
         if SHARED.set(shared).is_ok() {
             #[cfg(windows)]
@@ -294,6 +331,7 @@ mod tests {
     const ALT: u32 = 0x38;
     const SHIFT: u32 = 0x2A;
     const ESC: u32 = 0x01;
+    const F11: u32 = 0x57;
 
     fn on() -> Filter {
         let mut f = Filter::default();
@@ -434,5 +472,29 @@ mod tests {
         assert!(f.set_active(false).is_empty());
         // And a late release of a key the remote no longer holds is Windows'.
         assert_eq!(f.on_key(A, false, false, false), Action::Pass);
+    }
+
+    #[test]
+    fn f11_toggles_fullscreen_once_and_stays_local() {
+        let mut f = on();
+        assert_eq!(f.on_key(F11, false, true, false), Action::Fullscreen);
+        // Held down, Windows repeats the press: one toggle.
+        assert_eq!(f.on_key(F11, false, true, false), Action::Swallow);
+        assert_eq!(f.on_key(F11, false, false, false), Action::Swallow);
+        assert!(f.set_active(false).is_empty());
+    }
+
+    #[test]
+    fn f11_without_the_grab_is_the_windows() {
+        let mut f = Filter::default();
+        assert_eq!(f.on_key(F11, false, true, false), Action::Pass);
+        assert_eq!(f.on_key(F11, false, false, false), Action::Pass);
+        // Pressed under the grab, let go after it ended: still ours.
+        let mut f = on();
+        f.on_key(F11, false, true, false);
+        f.set_active(false);
+        assert_eq!(f.on_key(F11, false, false, false), Action::Swallow);
+        f.set_active(true);
+        assert_eq!(f.on_key(F11, false, true, false), Action::Fullscreen);
     }
 }

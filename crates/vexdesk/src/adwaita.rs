@@ -207,6 +207,21 @@ pub fn paint_monitor(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.add(egui::Shape::line(pulse.to_vec(), s));
 }
 
+/// `view-fullscreen-symbolic`, four corners pointing out, centered at `c`.
+pub fn paint_fullscreen(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let (d, arm) = (6.0, 4.0);
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let corner = c + egui::vec2(x * d, y * d);
+        let points = vec![
+            corner - egui::vec2(x * arm, 0.0),
+            corner,
+            corner - egui::vec2(0.0, y * arm),
+        ];
+        painter.add(egui::Shape::line(points, s));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
