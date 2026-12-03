@@ -10,6 +10,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/vexdesk.ico");
+        // The name Task Manager and the exe's Properties show, spelled as
+        // the app is rather than as the crate is.
+        res.set("FileDescription", "VexDesk");
+        res.set("ProductName", "VexDesk");
         res.compile().expect("cannot embed the icon in vexdesk.exe");
     }
 }

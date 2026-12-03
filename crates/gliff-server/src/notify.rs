@@ -18,7 +18,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use gliff_transport::clipboard::progress::{describe, human_bytes, Jobs, Progress, State};
 
-const APP: &str = "gliff";
+const APP: &str = "VexDesk";
 const ICON: &str = "edit-paste-symbolic";
 const CANCEL: &str = "cancel";
 const BUS: &str = "org.freedesktop.Notifications";
