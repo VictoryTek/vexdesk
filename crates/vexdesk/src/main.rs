@@ -440,7 +440,9 @@ impl App {
     /// The window point as a remote pointer position, or `None` when the
     /// picture is not under it.
     fn to_remote(&self, p: PhysicalPosition<f64>) -> Option<(f64, f64)> {
-        if p.y < self.tab_bar_bottom() {
+        if p.y < self.tab_bar_bottom()
+            || self.gui.as_ref().is_some_and(|g| g.on_paste_box(p.x, p.y))
+        {
             return None;
         }
         let g = self.shown_session()?.geometry?;
@@ -671,18 +673,16 @@ impl App {
             Some(stats) => stats.line(s.geometry),
             None => s.video.clone(),
         });
+        // The shown Session's newest paste, copied out: it is read while
+        // the Session's question is borrowed.
+        let paste: Option<Progress> = self
+            .shown_session()
+            .and_then(|s| s.pastes.values().next_back().cloned());
         let (Some(window), Some(gui)) = (&self.window, &mut self.gui) else {
             return;
         };
         let connecting;
         let shown = self.machines.shown();
-        // Each Session's newest paste that shows, copied out: the tab bar
-        // reads it while the shown Session's question is borrowed.
-        let pastes: Vec<(String, Progress)> = self
-            .sessions
-            .iter()
-            .filter_map(|s| Some((s.machine.clone(), s.pastes.values().next_back()?.clone())))
-            .collect();
         let asking = shown.and_then(|m| {
             let session = self.sessions.iter_mut().find(|s| s.machine == m)?;
             session.asking.as_mut()
@@ -715,25 +715,22 @@ impl App {
             },
         };
         let scene = Scene {
-            tabs: self
-                .machines
-                .tabs()
-                .map(|(machine, status)| {
-                    let paste = pastes.iter().find(|(m, _)| m == machine).map(|(_, p)| p);
-                    (machine, status, paste)
-                })
-                .collect(),
+            tabs: self.machines.tabs().collect(),
             shown,
+            paste: paste.as_ref(),
             stats: stats.as_deref(),
             fullscreen,
             body,
         };
         let was_typing = gui.typing();
         let bar_was_shown = gui.bar_shown();
+        let on_box = |gui: &Gui| self.cursor.is_some_and(|p| gui.on_paste_box(p.x, p.y));
+        let was_on_box = on_box(gui);
         let action = gui.paint(window, scene);
         let typing = gui.typing();
-        // The tab bar slid in or out under a pointer that has not moved.
-        if gui.bar_shown() != bar_was_shown {
+        // The tab bar slid in or out, or the paste box came or went, under a
+        // pointer that has not moved.
+        if gui.bar_shown() != bar_was_shown || on_box(gui) != was_on_box {
             self.show_cursor_at(self.cursor);
         }
         // Keys typed in the address bar stay out of the remote.

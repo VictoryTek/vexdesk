@@ -36,10 +36,12 @@ const HINT_FADE: Duration = Duration::from_millis(400);
 
 /// What the window shows: the tab bar, with the address bar, over the body.
 pub struct Scene<'a> {
-    /// Each tab's Machine, its state, and the paste it shows, if any.
-    pub tabs: Vec<(&'a str, &'a Status, Option<&'a Progress>)>,
+    /// Each tab's Machine and its state.
+    pub tabs: Vec<(&'a str, &'a Status)>,
     /// The tab on screen, if any.
     pub shown: Option<&'a str>,
+    /// The shown Machine's newest paste in progress, over its picture.
+    pub paste: Option<&'a Progress>,
     /// The shown Machine's stats line, over its picture while stats are on.
     pub stats: Option<&'a str>,
     /// The window is fullscreen: the tab bar hides and slides in over the
@@ -106,6 +108,9 @@ pub struct Gui {
     bar_shown: bool,
     /// The note at the bottom of the picture, while it shows.
     hint: Option<Hint>,
+    /// The paste box over the picture in the last frame, whose clicks are
+    /// the window's.
+    paste_box: Option<Rect>,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -197,6 +202,7 @@ impl Gui {
             show_stats: false,
             bar_shown: false,
             hint: None,
+            paste_box: None,
             repaint_at: None,
         })
     }
@@ -307,6 +313,14 @@ impl Gui {
         self.bar_shown
     }
 
+    /// Whether the window point (`x`, `y`, in window pixels) is on the
+    /// paste box, so it is not the remote's.
+    pub fn on_paste_box(&self, x: f64, y: f64) -> bool {
+        let ppp = f64::from(self.ctx.pixels_per_point());
+        self.paste_box
+            .is_some_and(|r| r.contains(Pos2::new((x / ppp) as f32, (y / ppp) as f32)))
+    }
+
     /// Drop `machine`'s picture, when the session that sent it is over.
     pub fn clear_picture(&mut self, machine: &str) {
         if let (Some(video), Some(rs)) = (self.video.remove(machine), self.painter.render_state()) {
@@ -331,6 +345,7 @@ impl Gui {
         let in_use = self.typing;
         let shown = &mut self.bar_shown;
         let hint = hint_at(&mut self.hint, Instant::now());
+        let mut paste_box = None;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             let header = Palette::of(ui.visuals().dark_mode).header;
@@ -406,6 +421,13 @@ impl Gui {
             if let (Some(area), Some((text, left))) = (hint_area, hint) {
                 hint_toast(ui, area, text, left);
             }
+            if let (Some(area), Some(p), Some(machine)) = (hint_area, scene.paste, scene.shown) {
+                let (rect, cancel) = paste_overlay(ui, area, p);
+                paste_box = Some(rect);
+                if cancel {
+                    action = Some(Action::CancelPaste(machine.to_owned()));
+                }
+            }
             if full && slide > 0.0 {
                 overlay_bar(ui, slide, frame, |ui| {
                     bar_contents(ui, &scene, address, stats_on, &mut action)
@@ -413,6 +435,7 @@ impl Gui {
             }
         });
         self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
+        self.paste_box = paste_box;
         for command in std::mem::take(&mut out.platform_output.commands) {
             if let egui::OutputCommand::CopyText(text) = command {
                 self.state.set_clipboard_text(text);
@@ -527,11 +550,8 @@ fn tab_bar(ui: &mut egui::Ui, scene: &Scene, address: &mut String, action: &mut 
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for &(machine, status, paste) in &scene.tabs {
+            for &(machine, status) in &scene.tabs {
                 machine_tab(ui, machine, status, scene.shown == Some(machine), action);
-                if let Some(p) = paste {
-                    paste_progress(ui, machine, p, action);
-                }
             }
             let tabs = !scene.tabs.is_empty();
             let focused = ui.memory(|m| m.has_focus(address_id()));
@@ -659,7 +679,7 @@ fn remote_has_keys(scene: &Scene) -> bool {
     scene
         .tabs
         .iter()
-        .any(|&(m, status, _)| scene.shown == Some(m) && matches!(status, Status::Connected))
+        .any(|&(m, status)| scene.shown == Some(m) && matches!(status, Status::Connected))
 }
 
 /// The + as a flat button. As on Linux, Tab reaches it and Enter or Space
@@ -791,27 +811,106 @@ fn hint_toast(ui: &egui::Ui, area: Rect, text: &str, left: Duration) {
     painter.galley(rect.min + pad, galley, Color32::WHITE);
 }
 
-/// A paste that takes a while: a bar, and Cancel to stop it.
-fn paste_progress(ui: &mut egui::Ui, machine: &str, p: &Progress, action: &mut Option<Action>) {
-    let hint = format!("Pasting {}: {}", p.label, describe(p));
-    let bar = match p.percent() {
-        Some(percent) => egui::ProgressBar::new(percent as f32 / 100.0).show_percentage(),
-        // No total: the bar moves to show the paste is alive.
-        None => egui::ProgressBar::new(0.0).animate(true),
+/// A paste that takes a while, as the Linux Viewer's transfer bar: a dark
+/// rounded box across the bottom of `area`, with the label over the bar and
+/// a cancel icon at the right. Gives the box and whether cancel was clicked.
+fn paste_overlay(ui: &egui::Ui, area: Rect, p: &Progress) -> (Rect, bool) {
+    // GTK's sizes: the box's padding and spacing, an icon button, the bar.
+    const PAD: egui::Vec2 = egui::vec2(8.0, 6.0);
+    const BUTTON: f32 = 34.0;
+    const BAR: f32 = 8.0;
+    let width = (area.width() - 12.0).max(0.0);
+    let text_width = (width - PAD.x * 2.0 - 8.0 - BUTTON).max(0.0);
+    let size = ui.style().text_styles[&egui::TextStyle::Body].size;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        format!("Pasting {}: {}", p.label, describe(p)),
+        egui::FontId::proportional(size),
+        Color32::WHITE,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let column = galley.size().y + 2.0 + BAR;
+    let height = column.max(BUTTON) + PAD.y * 2.0;
+    let rect = Rect::from_min_size(
+        Pos2::new(area.left() + 6.0, area.bottom() - 6.0 - height),
+        egui::vec2(width, height),
+    );
+    // Above the body's panel, below the fullscreen tab bar.
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("paste"));
+    let ui = egui::Ui::new(
+        ui.ctx().clone(),
+        egui::Id::unique("paste"),
+        egui::UiBuilder::new().layer_id(layer).max_rect(rect),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(6),
+        Color32::from_black_alpha(179),
+    );
+    let top = rect.center().y - column / 2.0;
+    let text_at = Pos2::new(rect.left() + PAD.x, top);
+    let trough = Rect::from_min_size(
+        Pos2::new(text_at.x, top + galley.size().y + 2.0),
+        egui::vec2(text_width, BAR),
+    );
+    painter.galley(text_at, galley, Color32::WHITE);
+    let round = egui::CornerRadius::same(u8::MAX);
+    painter.rect_filled(trough, round, alpha(Color32::WHITE, 0.15));
+    let accent = Palette::of(ui.visuals().dark_mode).accent_bg;
+    let (from, to) = match p.percent() {
+        Some(percent) => (0.0, percent.min(100) as f32 / 100.0),
+        // No total: a block goes back and forth to show the paste is alive.
+        None => {
+            ui.ctx().request_repaint();
+            let from = pulse_at(ui.input(|i| i.time));
+            (from, from + PULSE_BLOCK)
+        }
     };
-    ui.scope(|ui| {
-        // The bar writes its percentage in the selection stroke's colour,
-        // which is now the faint focus ring.
-        ui.visuals_mut().override_text_color = Some(ui.visuals().text_color());
-        ui.add(bar.desired_width(80.0)).on_hover_text(hint);
-    });
-    if ui
-        .small_button("Cancel")
-        .on_hover_text("Stop the paste")
-        .clicked()
-    {
-        *action = Some(Action::CancelPaste(machine.to_owned()));
+    if to > from {
+        let fill = Rect::from_x_y_ranges(
+            trough.left() + trough.width() * from..=trough.left() + trough.width() * to,
+            trough.y_range(),
+        );
+        painter.rect_filled(fill, round, accent);
     }
+    let button_rect = Rect::from_center_size(
+        Pos2::new(rect.right() - PAD.x - BUTTON / 2.0, rect.center().y),
+        egui::Vec2::splat(BUTTON),
+    );
+    let button = ui
+        .interact(
+            button_rect,
+            ui.scope_id().with("cancel"),
+            egui::Sense::CLICK,
+        )
+        .on_hover_text("Cancel");
+    let tint = if button.is_pointer_button_down_on() {
+        0.3
+    } else if button.hovered() {
+        0.15
+    } else {
+        0.1
+    };
+    let painter = ui.painter();
+    painter.rect_filled(
+        button_rect,
+        egui::CornerRadius::same(6),
+        alpha(Color32::WHITE, tint),
+    );
+    adwaita::paint_close(painter, button_rect.center(), Color32::WHITE);
+    (rect, button.clicked_by(egui::PointerButton::Primary))
+}
+
+/// The share of the bar the moving block takes with no total, as GTK's.
+const PULSE_BLOCK: f32 = 0.2;
+
+/// Where the moving block starts, as a share of the bar, `t` seconds in: it
+/// crosses the bar each second and comes back.
+fn pulse_at(t: f64) -> f32 {
+    let phase = t.rem_euclid(2.0) as f32;
+    let there = if phase < 1.0 { phase } else { 2.0 - phase };
+    there * (1.0 - PULSE_BLOCK)
 }
 
 /// ssh's question, with the failure above it when it asks again. Enter or
@@ -983,8 +1082,9 @@ mod tests {
         let up = Status::Connected;
         let down = Status::Connecting;
         let scene = |shown| Scene {
-            tabs: vec![("a", &up, None), ("b", &down, None)],
+            tabs: vec![("a", &up), ("b", &down)],
             shown,
+            paste: None,
             stats: None,
             fullscreen: false,
             body: Body::Message(""),
@@ -1029,6 +1129,62 @@ mod tests {
             (false, F1),
             (false, Enter)
         ]));
+    }
+
+    /// Draw the paste box over `area` for two frames, the second with a
+    /// click at `at`, and give the box and whether it said cancel.
+    fn click_paste_box(area: Rect, at: Pos2) -> (Rect, bool) {
+        let ctx = egui::Context::default();
+        let p = Progress {
+            label: "3 files".into(),
+            done: 10,
+            total: None,
+            rate: 0.0,
+            state: gliff_transport::clipboard::progress::State::Running,
+        };
+        let mut result = (Rect::NOTHING, false);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![click(true), click(false)],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| result = paste_overlay(ui, area, &p));
+            out.textures_delta.clear();
+        }
+        result
+    }
+
+    #[test]
+    fn with_no_total_the_block_goes_back_and_forth_in_the_bar() {
+        assert_eq!(pulse_at(0.0), 0.0);
+        assert_eq!(pulse_at(1.0), 1.0 - PULSE_BLOCK);
+        assert!((pulse_at(0.5) - pulse_at(1.5)).abs() < 1e-6);
+        assert_eq!(pulse_at(2.0), 0.0);
+    }
+
+    #[test]
+    fn the_paste_box_sits_at_the_bottom_and_its_button_cancels() {
+        let area = Rect::from_min_max(Pos2::new(0.0, 32.0), Pos2::new(800.0, 600.0));
+        let (rect, cancel) = click_paste_box(area, Pos2::new(400.0, 300.0));
+        assert!(!cancel);
+        // Across the picture, 6 px in from its edges, as on Linux.
+        assert_eq!(
+            (rect.left(), rect.right(), rect.bottom()),
+            (6.0, 794.0, 594.0)
+        );
+        // The cancel button is at its right end.
+        let button = Pos2::new(rect.right() - 8.0 - 17.0, rect.center().y);
+        assert!(click_paste_box(area, button).1);
     }
 
     #[test]
