@@ -34,8 +34,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-#[cfg(windows)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,6 +131,9 @@ pub enum ToWin {
         serial: u32,
         kinds: Kinds,
         files: Vec<ClipboardFile>,
+        /// Set while the offer's pastes are cancelled, so a read that fails
+        /// then tells the reader it was cancelled, not broken.
+        cancelled: Arc<AtomicBool>,
     },
     /// Read the text (as UTF-8) or the picture (as PNG) now on the Windows
     /// clipboard, for the remote's request.
@@ -228,7 +231,8 @@ struct RemoteOffer {
     files_job: Option<(u32, mpsc::UnboundedSender<FileRead>)>,
     /// After a Cancel, reads are refused until a new paste reads the file
     /// names, so the cancelled paste does not go on with its next file.
-    refusing: bool,
+    /// Shared with the offer's streams, so their reads fail as cancelled.
+    refusing: Arc<AtomicBool>,
 }
 
 /// One file of the offer to fetch into a reader's stream: its index, size
@@ -290,14 +294,15 @@ impl Bridge {
     /// Stop every paste in progress: each fetch is aborted, which tells the
     /// remote, and a file being read fails.
     pub fn cancel_pastes(&self) {
+        // Refusing first, so a read the cancel fails sees it.
+        if let Some(offer) = self.remote.borrow_mut().as_mut() {
+            if offer.files_job.take().is_some() {
+                offer.refusing.store(true, Ordering::SeqCst);
+            }
+        }
         let ids: Vec<u32> = self.running.borrow_mut().drain().collect();
         for id in ids {
             self.jobs.cancel(id);
-        }
-        if let Some(offer) = self.remote.borrow_mut().as_mut() {
-            if offer.files_job.take().is_some() {
-                offer.refusing = true;
-            }
         }
     }
 
@@ -373,18 +378,20 @@ impl Bridge {
                     image: mime_types.iter().any(|m| m == PNG_MIME),
                     files: !files.is_empty(),
                 };
+                let refusing = Arc::new(AtomicBool::new(false));
                 self.remote.replace(Some(RemoteOffer {
                     serial,
                     kinds,
                     files: files.clone(),
                     picture: Rc::default(),
                     files_job: None,
-                    refusing: false,
+                    refusing: refusing.clone(),
                 }));
                 self.win.send(ToWin::Remote {
                     serial,
                     kinds,
                     files,
+                    cancelled: refusing,
                 });
             }
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
@@ -550,7 +557,7 @@ impl Bridge {
             FromWin::Listed { serial } => {
                 if let Some(offer) = self.remote.borrow_mut().as_mut() {
                     if offer.serial == serial {
-                        offer.refusing = false;
+                        offer.refusing.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -572,7 +579,7 @@ impl Bridge {
         let Some(file) = offer.files.get(index as usize).filter(|f| !f.dir) else {
             return;
         };
-        if offer.refusing {
+        if offer.refusing.load(Ordering::SeqCst) {
             return;
         }
         let mut read = (index, file.size, chunks);
@@ -1035,6 +1042,7 @@ mod win {
                     serial,
                     kinds,
                     files,
+                    cancelled,
                 } => {
                     let ole = STATE.with(|s| {
                         let mut s = s.borrow_mut();
@@ -1045,7 +1053,9 @@ mod win {
                     // Files make OLE the clipboard's owner, with the text
                     // and picture too; without them our window stays it.
                     let placed = match ole {
-                        Some(events) if kinds.files => ole::offer(serial, kinds, files, events),
+                        Some(events) if kinds.files => {
+                            ole::offer(serial, kinds, files, events, cancelled)
+                        }
                         _ => false,
                     };
                     let kinds = Kinds {
@@ -1398,6 +1408,44 @@ mod tests {
                     ..
                 })
             ));
+        });
+    }
+
+    #[test]
+    fn a_cancel_marks_the_offers_reads_cancelled_until_the_next_paste() {
+        let rt = rt();
+        LocalSet::new().block_on(&rt, async {
+            let (out, _out_rx) = outbound_channel();
+            let (win, from_bridge) = WinTx::detached();
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
+            let file = ClipboardFile {
+                path: "a.txt".into(),
+                size: 3,
+                dir: false,
+            };
+            bridge.on_peer(
+                ClipboardMsg::Offer {
+                    serial: 4,
+                    mime_types: vec![],
+                    files: vec![file],
+                },
+                Bytes::new(),
+            );
+            let Ok(ToWin::Remote { cancelled, .. }) = from_bridge.try_recv() else {
+                panic!("no offer for the clipboard thread");
+            };
+            let (chunks, _rx) = mpsc::channel(4);
+            bridge.on_win(FromWin::Stream {
+                serial: 4,
+                index: 0,
+                chunks,
+            });
+            assert!(!cancelled.load(Ordering::SeqCst));
+            bridge.cancel_pastes();
+            assert!(cancelled.load(Ordering::SeqCst));
+            // A new paste reads the names again: its reads go on.
+            bridge.on_win(FromWin::Listed { serial: 4 });
+            assert!(!cancelled.load(Ordering::SeqCst));
         });
     }
 
