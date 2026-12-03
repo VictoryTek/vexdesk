@@ -379,14 +379,13 @@ impl Gui {
                             stats_overlay(ui, line);
                         }
                         if let Some((text, left)) = hint {
-                            let opacity = hint_opacity(left);
-                            hint_toast(ui, text, opacity);
+                            hint_toast(ui, text, hint_opacity(left));
                             // Drawn again for each step of the fade, else
                             // when it begins.
-                            if opacity < 1.0 {
-                                ui.ctx().request_repaint();
-                            } else {
+                            if left > HINT_FADE {
                                 ui.ctx().request_repaint_after(left - HINT_FADE);
+                            } else {
+                                ui.ctx().request_repaint();
                             }
                         }
                     });
