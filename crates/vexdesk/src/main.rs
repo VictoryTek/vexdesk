@@ -682,6 +682,13 @@ impl App {
             Some(Action::Stop(machine)) => self.stop(&machine),
             Some(Action::Forget(machine)) => self.forget(&machine),
             Some(Action::Answer) => self.answer(),
+            Some(Action::Move {
+                machine,
+                target,
+                after,
+            }) => {
+                self.machines.move_tab(&machine, &target, after);
+            }
             Some(Action::CancelPaste(machine)) => {
                 if let Some(s) = self.sessions.iter().find(|s| s.machine == machine) {
                     let _ = s.cancel_paste.send(());

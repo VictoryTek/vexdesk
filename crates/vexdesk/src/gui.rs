@@ -59,6 +59,12 @@ pub enum Action {
     Answer,
     /// Stop this Machine's pastes in progress.
     CancelPaste(String),
+    /// Move the `machine` tab to just before `target`'s, or after it.
+    Move {
+        machine: String,
+        target: String,
+        after: bool,
+    },
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -353,7 +359,8 @@ fn clipboard_has_text() -> bool {
 
 /// A tab per Machine, then the + or, in its place, the address bar.
 fn tab_bar(ui: &mut egui::Ui, scene: &Scene, address: &mut String, action: &mut Option<Action>) {
-    // More tabs than fit scroll sideways, with the wheel or by dragging.
+    // More tabs than fit scroll sideways, with the wheel or by dragging the
+    // bar; a drag on a tab moves the tab.
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -403,7 +410,17 @@ fn machine_tab(
         12.0 + label.x + 2.0 + SLOT + 4.0,
         (label.y + 10.0).max(SLOT),
     );
-    let (rect, tab) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+    let (rect, tab) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    // Drag to reorder, as on Linux: dropped on a tab's left half, it goes
+    // before it, else after. A click that is not a drag still selects.
+    tab.dnd_set_drag_payload(machine.to_owned());
+    // From the pointer itself: `hover_pos` is none while another tab drags,
+    // and the interact position outlives a touch release.
+    let drop_after = || {
+        ui.ctx()
+            .pointer_interact_pos()
+            .is_some_and(|at| at.x > rect.center().x)
+    };
     let slot_rect = Rect::from_center_size(
         Pos2::new(rect.right() - 4.0 - SLOT / 2.0, rect.center().y),
         egui::Vec2::splat(SLOT),
@@ -450,6 +467,24 @@ fn machine_tab(
         alpha(p.fg, 0.55)
     };
     mark.paint(painter, slot_rect.center(), icon, &p);
+    if let Some(dragged) = tab.dnd_hover_payload::<String>() {
+        if *dragged != machine {
+            // A line in the gap the tab will land in.
+            let x = if drop_after() {
+                rect.right() + 3.0
+            } else {
+                rect.left() - 3.0
+            };
+            painter.vline(x, rect.y_range(), egui::Stroke::new(2.0, p.accent));
+        }
+    }
+    if let Some(dragged) = tab.dnd_release_payload::<String>() {
+        *action = Some(Action::Move {
+            machine: (*dragged).clone(),
+            target: machine.to_owned(),
+            after: drop_after(),
+        });
+    }
     if tab.on_hover_text(hint).clicked() {
         *action = Some(Action::Connect(machine.to_owned()));
     }
