@@ -29,6 +29,8 @@ pub struct Scene<'a> {
     pub tabs: Vec<(&'a str, &'a Status, Option<&'a Progress>)>,
     /// The tab on screen, if any.
     pub shown: Option<&'a str>,
+    /// The shown Machine's stats line, over its picture while stats are on.
+    pub stats: Option<&'a str>,
     pub body: Body<'a>,
 }
 
@@ -81,6 +83,8 @@ pub struct Gui {
     typing: bool,
     /// The modifier keys held now.
     modifiers: ModifiersState,
+    /// The stats toggle is on.
+    show_stats: bool,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -135,6 +139,7 @@ impl Gui {
             address: String::new(),
             typing: false,
             modifiers: ModifiersState::empty(),
+            show_stats: false,
             repaint_at: None,
         })
     }
@@ -251,6 +256,7 @@ impl Gui {
         let input = self.state.take_egui_input(window);
         let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
         let address = &mut self.address;
+        let stats_on = &mut self.show_stats;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             let header = Palette::of(ui.visuals().dark_mode).header;
@@ -261,7 +267,17 @@ impl Gui {
                         .fill(header)
                         .inner_margin(egui::Margin::symmetric(6, 0)),
                 )
-                .show(ui, |ui| tab_bar(ui, &scene, address, &mut action));
+                .show(ui, |ui| {
+                    // The stats toggle at the right end, as on Linux; the
+                    // tabs take the rest.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        stats_toggle(ui, stats_on);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            tab_bar(ui, &scene, address, &mut action)
+                        });
+                    });
+                });
+            let stats = scene.stats.filter(|line| *stats_on && !line.is_empty());
             match &mut scene.body {
                 Body::Picture(fit) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
@@ -275,6 +291,9 @@ impl Gui {
                             );
                             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                             ui.painter().image(id, rect, uv, Color32::WHITE);
+                        }
+                        if let Some(line) = stats {
+                            stats_overlay(ui, line);
                         }
                     });
                 }
@@ -544,6 +563,49 @@ fn add_button(ui: &mut egui::Ui, keyboard: bool) -> bool {
     }
 }
 
+/// The stats toggle, a flat button as on Linux, shaded while on. It takes
+/// clicks alone, so keys stay with the remote.
+fn stats_toggle(ui: &mut egui::Ui, on: &mut bool) {
+    let p = Palette::of(ui.visuals().dark_mode);
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::CLICK);
+    let response = response.on_hover_text("Show stats");
+    if response.clicked_by(egui::PointerButton::Primary) {
+        *on = !*on;
+    }
+    let tint = if *on || response.is_pointer_button_down_on() {
+        0.14
+    } else if response.hovered() {
+        0.07
+    } else {
+        0.0
+    };
+    if tint > 0.0 {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), alpha(p.fg, tint));
+    }
+    adwaita::paint_monitor(ui.painter(), rect.center(), p.fg);
+}
+
+/// The stats line in the picture's top-left corner: white monospace on a
+/// dark rounded box, as on Linux.
+fn stats_overlay(ui: &egui::Ui, line: &str) {
+    let size = ui.style().text_styles[&egui::TextStyle::Body].size;
+    let galley = ui.painter().layout_no_wrap(
+        line.to_owned(),
+        egui::FontId::monospace(size),
+        Color32::WHITE,
+    );
+    let at = ui.max_rect().min + egui::vec2(6.0, 6.0);
+    let rect = Rect::from_min_size(at, galley.size() + egui::vec2(12.0, 12.0));
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(6),
+        Color32::from_black_alpha(153),
+    );
+    painter.galley(at + egui::vec2(6.0, 6.0), galley, Color32::WHITE);
+}
+
 /// A paste that takes a while: a bar, and Cancel to stop it.
 fn paste_progress(ui: &mut egui::Ui, machine: &str, p: &Progress, action: &mut Option<Action>) {
     let hint = format!("Pasting {}: {}", p.label, describe(p));
@@ -707,6 +769,7 @@ mod tests {
         let scene = |shown| Scene {
             tabs: vec![("a", &up, None), ("b", &down, None)],
             shown,
+            stats: None,
             body: Body::Message(""),
         };
         assert!(remote_has_keys(&scene(Some("a"))));

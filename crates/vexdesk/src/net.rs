@@ -6,14 +6,14 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, Codec,
-    ServerMsg, PROTOCOL_VERSION,
+    ServerMsg, VideoPipeline, PROTOCOL_VERSION,
 };
 use gliff_sw::{BgraFrame, Decoder};
 use gliff_transport::clipboard::progress::Progress;
@@ -37,6 +37,8 @@ const MAX_STREAM: (u32, u32) = (3840, 2160);
 /// The CPU decoder holds the first picture of a High-profile stream until
 /// the next access unit; a still screen sends none, so drain it after this.
 const IDLE_DRAIN: Duration = Duration::from_millis(150);
+/// How often the stats overlay's line is sent.
+const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// How long the last messages (Bye) get to leave before the worker ends.
 const FLUSH_WAIT: Duration = Duration::from_secs(1);
 
@@ -50,6 +52,42 @@ pub struct Geometry {
     pub view: (u32, u32),
     /// Effective stream scale x1000.
     pub scale_milli: u32,
+}
+
+/// A Session's last second of video, for the stats overlay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stats {
+    /// The server's tier, then this viewer's: "GPU→CPU".
+    pub video: String,
+    pub fps: f32,
+    pub mbit: f32,
+    /// The mean decode time of a picture.
+    pub decode_ms: f32,
+    /// The server's frame-rate ceiling.
+    pub fps_cap: u32,
+}
+
+impl Stats {
+    /// The overlay's line, as the Linux Viewer writes it, with the size of
+    /// the picture on screen (`geometry`).
+    pub fn line(&self, geometry: Option<Geometry>) -> String {
+        let (stream, view) = geometry.map_or(((0, 0), (0, 0)), |g| (g.stream, g.view));
+        let size = if stream == view {
+            format!("{}x{}", stream.0, stream.1)
+        } else {
+            format!("{}x{} → {}x{}", stream.0, stream.1, view.0, view.1)
+        };
+        let Self {
+            video,
+            fps,
+            mbit,
+            decode_ms,
+            fps_cap,
+        } = self;
+        format!(
+            "{video}  {fps:.0} fps  {mbit:.1} Mbit/s  decode {decode_ms:.1} ms  {size} @{fps_cap}"
+        )
+    }
 }
 
 pub struct Picture {
@@ -71,17 +109,18 @@ pub enum UiEvent {
     Cursor,
     Connected {
         headless: bool,
+        /// The stats line until the first stats arrive.
+        video: String,
     },
+    /// The last second's stats.
+    Stats(Stats),
     /// A line for the tab, or `None` to clear it.
     Notice(Option<String>),
     /// ssh asks for a password (or a passphrase, or a yes).
     Ask(Question),
     /// A paste from the remote that takes a while, as it goes, until a
     /// final state.
-    Transfer {
-        id: u32,
-        progress: Progress,
-    },
+    Transfer { id: u32, progress: Progress },
     /// The worker ended, with the reason if it failed.
     Closed(Option<String>),
     /// The worker ended on a server it cannot work with, with why: trying
@@ -358,6 +397,8 @@ where
                     scale_milli,
                     view_width,
                     view_height,
+                    pipeline,
+                    fps_cap,
                     ..
                 } if got_ack => {
                     let cfg = Config::new(
@@ -366,7 +407,7 @@ where
                         scale_milli,
                         (view_width, view_height),
                     )?;
-                    return Ok::<_, anyhow::Error>((cfg, headless));
+                    return Ok::<_, anyhow::Error>((cfg, headless, pipeline, fps_cap));
                 }
                 ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
                     return Err(Incompatible(message).into())
@@ -376,13 +417,17 @@ where
             }
         }
     };
-    let (mut cfg, headless) = tokio::select! {
+    let (mut cfg, headless, pipeline, mut fps_cap) = tokio::select! {
         done = handshake => done?,
         _ = async { while input.recv().await.is_some() {} } => return Ok(()),
     };
     let mut decoder = cfg.decoder()?;
     tracing::info!(?cfg.geometry, headless, "connected");
-    ui.send(UiEvent::Connected { headless });
+    let mut video = tier_label(pipeline);
+    ui.send(UiEvent::Connected {
+        headless,
+        video: video.clone(),
+    });
 
     // Writes run on their own task so reading never waits on a write.
     let (out_tx, mut out_rx) = unbounded_channel::<(ClientMsg, Bytes)>();
@@ -444,6 +489,13 @@ where
 
     let mut drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
     let mut logged_first = false;
+    // The stats of the second so far, counted as the Linux Viewer counts
+    // them: decoded pictures, received bytes, and their decode time.
+    let mut frames_since = 0u32;
+    let mut bytes_since = 0u64;
+    let mut decode_ms_acc = 0f32;
+    let mut last_report = Instant::now();
+    let mut report_at = tokio::time::Instant::now() + REPORT_EVERY;
     // Geometry of the access units inside the decoder, oldest first: the CPU
     // decoder returns the PREVIOUS unit's picture, and a scale-only config
     // can land in between, so a picture takes the geometry it was sent under.
@@ -506,6 +558,27 @@ where
                 keymap = next;
                 continue;
             }
+            // On a timer, so a still screen, which sends nothing, shows 0 fps.
+            _ = tokio::time::sleep_until(report_at) => {
+                let secs = last_report.elapsed().as_secs_f32();
+                ui.send(UiEvent::Stats(Stats {
+                    video: video.clone(),
+                    fps: frames_since as f32 / secs,
+                    mbit: bytes_since as f32 * 8.0 / 1_000_000.0 / secs,
+                    decode_ms: if frames_since > 0 {
+                        decode_ms_acc / frames_since as f32
+                    } else {
+                        0.0
+                    },
+                    fps_cap,
+                }));
+                frames_since = 0;
+                bytes_since = 0;
+                decode_ms_acc = 0.0;
+                last_report = Instant::now();
+                report_at = tokio::time::Instant::now() + REPORT_EVERY;
+                continue;
+            }
             _ = tokio::time::sleep_until(drain_at), if decoder.has_pending() => {
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
                 match decoder.flush() {
@@ -542,8 +615,11 @@ where
                     Bytes::new()
                 };
                 drain_at = tokio::time::Instant::now() + IDLE_DRAIN;
+                bytes_since += u64::from(data_len) + u64::from(aux_len);
                 in_decoder.push_back(cfg.geometry);
+                let t0 = Instant::now();
                 let decoded = decoder.decode(&main, &aux);
+                let dec_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 // Ack at once so the server keeps pacing.
                 let _ = out_tx.send((
                     ClientMsg::FrameAck {
@@ -556,6 +632,8 @@ where
                     Ok(Some(frame)) => {
                         let geometry = in_decoder.pop_front().unwrap_or(cfg.geometry);
                         publish(frame, geometry, &mut logged_first);
+                        frames_since += 1;
+                        decode_ms_acc += dec_ms;
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -572,8 +650,12 @@ where
                 scale_milli,
                 view_width,
                 view_height,
+                pipeline,
+                fps_cap: cap,
                 ..
             } => {
+                video = tier_label(pipeline);
+                fps_cap = cap;
                 let next = Config::new(
                     (width, height),
                     chroma,
@@ -638,6 +720,16 @@ where
     }
 }
 
+/// The tiers in use, server then this viewer's CPU decoder, as the Linux
+/// Viewer's stats line shows them: "GPU→CPU".
+fn tier_label(pipeline: Option<VideoPipeline>) -> String {
+    let server = pipeline.map_or("?", |p| match p {
+        VideoPipeline::Gpu => "GPU",
+        VideoPipeline::Cpu => "CPU",
+    });
+    format!("{server}→CPU")
+}
+
 fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -654,6 +746,35 @@ mod tests {
 
     const US: &str = "00000409";
     const GERMAN: &str = "00000407";
+
+    #[test]
+    fn the_stats_line_reads_as_on_linux() {
+        let stats = Stats {
+            video: "GPU→CPU".into(),
+            fps: 59.6,
+            mbit: 12.34,
+            decode_ms: 3.21,
+            fps_cap: 60,
+        };
+        let at = |stream, view| Geometry {
+            stream,
+            view,
+            scale_milli: 1000,
+        };
+        assert_eq!(
+            stats.line(Some(at((1920, 1080), (1920, 1080)))),
+            "GPU→CPU  60 fps  12.3 Mbit/s  decode 3.2 ms  1920x1080 @60"
+        );
+        assert_eq!(
+            stats.line(Some(at((1280, 720), (1920, 1080)))),
+            "GPU→CPU  60 fps  12.3 Mbit/s  decode 3.2 ms  1280x720 → 1920x1080 @60"
+        );
+        // No picture yet.
+        assert_eq!(
+            stats.line(None),
+            "GPU→CPU  60 fps  12.3 Mbit/s  decode 3.2 ms  0x0 @60"
+        );
+    }
 
     #[test]
     fn a_two_stream_or_single_stream_kind_is_accepted() {
@@ -771,7 +892,10 @@ mod tests {
             server.accept(320, 240).await;
             assert!(matches!(
                 window.event().await,
-                UiEvent::Connected { headless: false }
+                UiEvent::Connected {
+                    headless: false,
+                    ..
+                }
             ));
 
             let frames = encode(320, 240, false, &grey(320, 240), 2);

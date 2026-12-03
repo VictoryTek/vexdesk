@@ -47,7 +47,7 @@ use gliff_transport::SshTarget;
 use grab::Grab;
 use gui::{Action, Body, Gui, Scene};
 use machines::{Machines, Status};
-use net::{CursorSlot, Geometry, Slot, Ui, UiEvent};
+use net::{CursorSlot, Geometry, Slot, Stats, Ui, UiEvent};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use winit::application::ApplicationHandler;
@@ -273,6 +273,10 @@ struct Session {
     pastes: BTreeMap<u32, Progress>,
     /// The geometry its newest picture taken was encoded under.
     geometry: Option<Geometry>,
+    /// Its stats line until the first stats arrive.
+    video: String,
+    /// Its last second's stats, kept while its tab is in the background.
+    stats: Option<Stats>,
     /// Its video already draws the remote cursor, so the window shows none
     /// of its own unless the server sends a usable shape.
     headless: bool,
@@ -454,6 +458,8 @@ impl App {
                 cancel_paste,
                 pastes: BTreeMap::new(),
                 geometry: None,
+                video: String::new(),
+                stats: None,
                 headless: false,
                 remote_cursor: None,
                 connected: false,
@@ -614,6 +620,11 @@ impl App {
 
     fn redraw(&mut self) {
         let fit = self.fit();
+        // The shown Session's stats line, with the size of its picture.
+        let stats = self.shown_session().map(|s| match &s.stats {
+            Some(stats) => stats.line(s.geometry),
+            None => s.video.clone(),
+        });
         let (Some(window), Some(gui)) = (&self.window, &mut self.gui) else {
             return;
         };
@@ -667,6 +678,7 @@ impl App {
                 })
                 .collect(),
             shown,
+            stats: stats.as_deref(),
             body,
         };
         let was_typing = gui.typing();
@@ -924,11 +936,13 @@ impl ApplicationHandler<AppEvent> for App {
                     self.take_cursor(event_loop, id, &shape);
                 }
             }
-            UiEvent::Connected { headless } => {
+            UiEvent::Connected { headless, video } => {
                 let Some(session) = self.session_mut(id) else {
                     return;
                 };
                 session.headless = headless;
+                session.video = video;
+                session.stats = None;
                 // Tell the server the window's size, as the GTK viewer does.
                 session.last_resize = None;
                 // Not before now: while ssh may still ask for a password the
@@ -941,6 +955,14 @@ impl ApplicationHandler<AppEvent> for App {
                 self.request_resize();
                 self.grab_if_ready();
                 self.redraw_soon();
+            }
+            UiEvent::Stats(stats) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.stats = Some(stats);
+                }
+                if self.shown_session().is_some_and(|s| s.id == id) {
+                    self.redraw_soon();
+                }
             }
             UiEvent::Notice(notice) => {
                 if let Some(line) = &notice {
