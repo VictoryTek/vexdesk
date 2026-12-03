@@ -23,8 +23,9 @@ use crate::view::{self, Fit};
 /// The tab bar's height, in logical pixels. The picture goes below it.
 pub const TAB_BAR: f32 = 32.0;
 /// In fullscreen the pointer this close to the top brings the tab bar in,
-/// and this far below it takes it away, in logical pixels, as on Linux.
+/// in logical pixels, as on Linux.
 const EDGE: f32 = 2.0;
+/// And this far below the bar takes it away.
 const LEAVE_MARGIN: f32 = 8.0;
 /// The tab bar's slide, in seconds: GTK's revealer.
 const SLIDE: f32 = 0.25;
@@ -279,7 +280,8 @@ impl Gui {
         let address = &mut self.address;
         let stats_on = &mut self.show_stats;
         let full = scene.fullscreen;
-        let in_use = self.typing || !address.trim().is_empty();
+        // As on Linux, in use means focused.
+        let in_use = self.typing;
         let shown = &mut self.bar_shown;
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
@@ -764,9 +766,9 @@ fn password_prompt(
 }
 
 /// Whether the fullscreen tab bar is slid in, from whether it was, the
-/// pointer's height (none off the window) and whether the address bar is in
-/// use. As on Linux the top edge brings it in, and the pointer well below
-/// it or off the window takes it away, but not from a half-typed address.
+/// pointer's height (none off the window) and whether the address bar has
+/// the focus. As on Linux the top edge brings it in, and the pointer well
+/// below it or off the window takes it away, but not from the focused field.
 fn bar_shown(was: bool, pointer_y: Option<f32>, in_use: bool) -> bool {
     match pointer_y {
         Some(y) if y <= EDGE => true,

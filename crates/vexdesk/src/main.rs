@@ -376,6 +376,7 @@ impl App {
         }
     }
 
+    /// The window is fullscreen, however it got there or left.
     fn fullscreen(&self) -> bool {
         self.window
             .as_ref()
@@ -660,6 +661,7 @@ impl App {
 
     fn redraw(&mut self) {
         let fit = self.fit();
+        let fullscreen = self.fullscreen();
         // The shown Session's stats line, with the size of its picture.
         let stats = self.shown_session().map(|s| match &s.stats {
             Some(stats) => stats.line(s.geometry),
@@ -719,7 +721,7 @@ impl App {
                 .collect(),
             shown,
             stats: stats.as_deref(),
-            fullscreen: window.fullscreen().is_some(),
+            fullscreen,
             body,
         };
         let was_typing = gui.typing();
