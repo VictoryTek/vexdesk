@@ -35,6 +35,20 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
+  # This fork is VexDesk (#45). The window title and the paste notifications
+  # name the app in upstream's files, so they are renamed here at build time
+  # rather than edited in git, which keeps upstream merges conflict-free. If
+  # upstream changes one of these lines, --replace-fail stops the build: update
+  # the old text here. Ids (binary, app id, icon, desktop file) stay gliff.
+  postPatch = ''
+    substituteInPlace crates/gliff/src/main.rs \
+      --replace-fail '"{} — Gliff"' '"{} — VexDesk"' \
+      --replace-fail '.title("Gliff")' '.title("VexDesk")' \
+      --replace-fail 'set_title(Some("Gliff"))' 'set_title(Some("VexDesk"))'
+    substituteInPlace crates/gliff-server/src/notify.rs \
+      --replace-fail 'const APP: &str = "gliff";' 'const APP: &str = "VexDesk";'
+  '';
+
   nativeBuildInputs = [ pkg-config nasm wrapGAppsHook4 rustPlatform.bindgenHook ];
   buildInputs = [ gtk4 libadwaita libva libdrm libgbm libxkbcommon dbus pipewire vulkan-loader wayland ];
 
@@ -48,8 +62,10 @@ rustPlatform.buildRustPackage {
     # VexDesk's icon, under the name the viewer and its entry look up (gliff).
     install -Dm644 crates/vexdesk/assets/vexdesk.svg "$out/share/icons/hicolor/scalable/apps/gliff.svg"
     install -Dm644 pkgbuild/gliff.desktop "$out/share/applications/gliff.desktop"
-    # The entry is upstream's and names Hyprland only; this fork serves GNOME too.
+    # The entry is upstream's: it names Hyprland only and calls the app Gliff;
+    # this fork serves GNOME too and is VexDesk. Ids stay gliff (app id, icon).
     substituteInPlace "$out/share/applications/gliff.desktop" \
+      --replace-fail "Name=Gliff" "Name=VexDesk" \
       --replace-fail "a Hyprland session over SSH" "a Hyprland or GNOME session over SSH" \
       --replace-fail "ssh;hyprland;" "ssh;hyprland;gnome;"
     install -Dm644 docs/hardware-quirks.md "$out/share/doc/gliff/hardware-quirks.md"
