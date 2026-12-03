@@ -11,6 +11,8 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
@@ -19,8 +21,9 @@ use gliff_proto::ClipboardFile;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use windows::core::{Ref, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_FAIL, E_NOTIMPL, E_OUTOFMEMORY,
-    OLE_E_ADVISENOTSUPPORTED, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_READFAULT,
+    GlobalFree, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, ERROR_CANCELLED, E_FAIL, E_NOTIMPL,
+    E_OUTOFMEMORY, OLE_E_ADVISENOTSUPPORTED, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
+    STG_E_READFAULT,
 };
 use windows::Win32::System::Com::{
     IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA,
@@ -63,6 +66,7 @@ pub fn offer(
     kinds: Kinds,
     files: Vec<ClipboardFile>,
     events: UnboundedSender<FromWin>,
+    cancelled: Arc<AtomicBool>,
 ) -> bool {
     let Some(descriptors) = file_descriptors(&files) else {
         tracing::warn!("a remote file name is too long for Windows; the files are not offered");
@@ -75,6 +79,7 @@ pub fn offer(
         descriptors,
         formats: Formats::register(),
         events,
+        cancelled,
     }
     .into();
     // Another program may hold the clipboard briefly.
@@ -117,6 +122,7 @@ struct DataObject {
     descriptors: Vec<u8>,
     formats: Formats,
     events: UnboundedSender<FromWin>,
+    cancelled: Arc<AtomicBool>,
 }
 
 fn format(cf: u16, tymed: i32, lindex: i32) -> FORMATETC {
@@ -203,6 +209,7 @@ impl IDataObject_Impl for DataObject_Impl {
                 index: f.lindex as u32,
                 size: file.size,
                 events: self.events.clone(),
+                cancelled: self.cancelled.clone(),
                 reading: RefCell::default(),
             }
             .into();
@@ -311,6 +318,7 @@ struct FileStream {
     index: u32,
     size: u64,
     events: UnboundedSender<FromWin>,
+    cancelled: Arc<AtomicBool>,
     reading: RefCell<Reading>,
 }
 
@@ -332,7 +340,7 @@ impl FileStream {
     fn read(&self, out: &mut [u8]) -> Result<usize, HRESULT> {
         let mut r = self.reading.borrow_mut();
         if r.failed {
-            return Err(STG_E_READFAULT);
+            return Err(read_error(self.cancelled.load(Ordering::SeqCst)));
         }
         if r.chunks.is_none() && !r.ended {
             let (chunks, rx) = mpsc::channel(WINDOW as usize + 2);
@@ -372,12 +380,22 @@ impl FileStream {
                 None => {
                     r.failed = true;
                     r.chunks = None;
-                    return Err(STG_E_READFAULT);
+                    return Err(read_error(self.cancelled.load(Ordering::SeqCst)));
                 }
             }
         }
         r.pos += n as u64;
         Ok(n)
+    }
+}
+
+/// What a failed read tells the reader. A Cancel is the user's: Explorer
+/// then stops the copy without an error box, as for its own Cancel.
+fn read_error(cancelled: bool) -> HRESULT {
+    if cancelled {
+        ERROR_CANCELLED.to_hresult()
+    } else {
+        STG_E_READFAULT
     }
 }
 

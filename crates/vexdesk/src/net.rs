@@ -1306,7 +1306,7 @@ mod tests {
             };
             assert!(matches!(
                 window.clipboard_request().await,
-                ToWin::Remote { serial: 7, kinds, files } if kinds == files_only && files == vec![b]
+                ToWin::Remote { serial: 7, kinds, files, .. } if kinds == files_only && files == vec![b]
             ));
             let chunks = open_stream(&window, 7, 0);
             let ClientMsg::ClipboardRequest {

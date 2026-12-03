@@ -180,6 +180,14 @@ pub fn paint_plus(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.line_segment([c + egui::vec2(0.0, -d), c + egui::vec2(0.0, d)], s);
 }
 
+/// `window-close-symbolic`, an X centered at `c`.
+pub fn paint_close(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let d = 4.0;
+    let s = Stroke::new(2.0, color);
+    painter.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], s);
+    painter.line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], s);
+}
+
 /// `go-next-symbolic`, a right arrow centered at `c`.
 pub fn paint_next(painter: &egui::Painter, c: Pos2, color: Color32) {
     let d = 5.5;

@@ -178,6 +178,7 @@ fn run() -> anyhow::Result<ExitCode> {
         gui: None,
         cursor: None,
         pressed: HashSet::new(),
+        kept: HashSet::new(),
         resize_due: None,
         usage: None,
         failed: false,
@@ -327,6 +328,9 @@ struct App {
     /// Keys the shown Session believes are down, released when focus is lost
     /// or another tab is shown.
     pressed: HashSet<u32>,
+    /// Buttons pressed off the picture (the tab bar, the paste box), whose
+    /// releases are the window's too.
+    kept: HashSet<u32>,
     resize_due: Option<Instant>,
     /// What the command line was missing, shown instead of everything else.
     usage: Option<String>,
@@ -440,7 +444,9 @@ impl App {
     /// The window point as a remote pointer position, or `None` when the
     /// picture is not under it.
     fn to_remote(&self, p: PhysicalPosition<f64>) -> Option<(f64, f64)> {
-        if p.y < self.tab_bar_bottom() {
+        if p.y < self.tab_bar_bottom()
+            || self.gui.as_ref().is_some_and(|g| g.on_paste_box(p.x, p.y))
+        {
             return None;
         }
         let g = self.shown_session()?.geometry?;
@@ -671,18 +677,16 @@ impl App {
             Some(stats) => stats.line(s.geometry),
             None => s.video.clone(),
         });
+        // The shown Session's newest paste, copied out: it is read while
+        // the Session's question is borrowed.
+        let paste: Option<Progress> = self
+            .shown_session()
+            .and_then(|s| s.pastes.values().next_back().cloned());
         let (Some(window), Some(gui)) = (&self.window, &mut self.gui) else {
             return;
         };
         let connecting;
         let shown = self.machines.shown();
-        // Each Session's newest paste that shows, copied out: the tab bar
-        // reads it while the shown Session's question is borrowed.
-        let pastes: Vec<(String, Progress)> = self
-            .sessions
-            .iter()
-            .filter_map(|s| Some((s.machine.clone(), s.pastes.values().next_back()?.clone())))
-            .collect();
         let asking = shown.and_then(|m| {
             let session = self.sessions.iter_mut().find(|s| s.machine == m)?;
             session.asking.as_mut()
@@ -715,25 +719,22 @@ impl App {
             },
         };
         let scene = Scene {
-            tabs: self
-                .machines
-                .tabs()
-                .map(|(machine, status)| {
-                    let paste = pastes.iter().find(|(m, _)| m == machine).map(|(_, p)| p);
-                    (machine, status, paste)
-                })
-                .collect(),
+            tabs: self.machines.tabs().collect(),
             shown,
+            paste: paste.as_ref(),
             stats: stats.as_deref(),
             fullscreen,
             body,
         };
         let was_typing = gui.typing();
         let bar_was_shown = gui.bar_shown();
+        let on_box = |gui: &Gui| self.cursor.is_some_and(|p| gui.on_paste_box(p.x, p.y));
+        let was_on_box = on_box(gui);
         let action = gui.paint(window, scene);
         let typing = gui.typing();
-        // The tab bar slid in or out under a pointer that has not moved.
-        if gui.bar_shown() != bar_was_shown {
+        // The tab bar slid in or out, or the paste box came or went, under a
+        // pointer that has not moved.
+        if gui.bar_shown() != bar_was_shown || on_box(gui) != was_on_box {
             self.show_cursor_at(self.cursor);
         }
         // Keys typed in the address bar stay out of the remote.
@@ -1113,18 +1114,20 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::MouseInput { state, button, .. } => {
-                // Presses off the picture (the tab bar) are the window's;
-                // a release always goes, so no button stays down.
                 let pressed = state == ElementState::Pressed;
                 let remote = self.cursor.and_then(|p| self.to_remote(p));
-                if !self.on_session() || (pressed && remote.is_none()) {
+                if !self.on_session() {
+                    return;
+                }
+                let code = keys::evdev_button(button);
+                if !forward_button(&mut self.kept, code, pressed, remote.is_some()) {
                     return;
                 }
                 if pressed && self.released {
                     self.released = false;
                     self.grab_if_ready();
                 }
-                let Some(button) = keys::evdev_button(button) else {
+                let Some(button) = code else {
                     return;
                 };
                 // The pointer may not have moved since the window opened.
@@ -1257,5 +1260,53 @@ impl App {
                 stop,
             });
         }
+    }
+}
+
+/// Whether a press or release of `button` goes to the remote. Presses off
+/// the picture (the tab bar, the paste box) are the window's, and so are
+/// their releases; any other release goes, so no button stays down.
+fn forward_button(
+    kept: &mut HashSet<u32>,
+    button: Option<u32>,
+    pressed: bool,
+    on_picture: bool,
+) -> bool {
+    if pressed {
+        // A press that goes also drops a kept one whose release was missed.
+        if let Some(b) = button {
+            if on_picture {
+                kept.remove(&b);
+            } else {
+                kept.insert(b);
+            }
+        }
+        on_picture
+    } else {
+        !button.is_some_and(|b| kept.remove(&b))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_button_pressed_off_the_picture_keeps_its_release() {
+        let mut kept = HashSet::new();
+        const LEFT: Option<u32> = Some(0x110);
+        // Pressed on the paste box, released anywhere: neither goes.
+        assert!(!forward_button(&mut kept, LEFT, true, false));
+        assert!(!forward_button(&mut kept, LEFT, false, true));
+        // Pressed on the picture: both go, even if released off it.
+        assert!(forward_button(&mut kept, LEFT, true, true));
+        assert!(forward_button(&mut kept, LEFT, false, false));
+        // A release with no press seen still goes, so none stays down.
+        assert!(forward_button(&mut kept, LEFT, false, true));
+        // A kept press whose release was missed (the Session ended) does
+        // not take the release of the next press that goes.
+        assert!(!forward_button(&mut kept, LEFT, true, false));
+        assert!(forward_button(&mut kept, LEFT, true, true));
+        assert!(forward_button(&mut kept, LEFT, false, true));
     }
 }
