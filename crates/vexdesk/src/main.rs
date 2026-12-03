@@ -1273,8 +1273,13 @@ fn forward_button(
     on_picture: bool,
 ) -> bool {
     if pressed {
-        if let (false, Some(b)) = (on_picture, button) {
-            kept.insert(b);
+        // A press that goes also drops a kept one whose release was missed.
+        if let Some(b) = button {
+            if on_picture {
+                kept.remove(&b);
+            } else {
+                kept.insert(b);
+            }
         }
         on_picture
     } else {
@@ -1297,6 +1302,11 @@ mod tests {
         assert!(forward_button(&mut kept, LEFT, true, true));
         assert!(forward_button(&mut kept, LEFT, false, false));
         // A release with no press seen still goes, so none stays down.
+        assert!(forward_button(&mut kept, LEFT, false, true));
+        // A kept press whose release was missed (the Session ended) does
+        // not take the release of the next press that goes.
+        assert!(!forward_button(&mut kept, LEFT, true, false));
+        assert!(forward_button(&mut kept, LEFT, true, true));
         assert!(forward_button(&mut kept, LEFT, false, true));
     }
 }
