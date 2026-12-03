@@ -251,7 +251,11 @@ Every crate with `unsafe` documents the safety requirements at each block.
   application can still open what it was just handed, or when the session
   ends. A loop guard on each side (a marker mime type on the server's
   source, a check for our own proxy provider on the client) stops a proxy we
-  set from being offered back, and from being read to serve the peer. A paste is a
+  set from being offered back, and from being read to serve the peer. The
+  client offers only copies made once the session streams, never the
+  selection it holds at connect: the server offers its own clipboard at
+  session start, and the two offers would cross, cutting off Mutter's eager
+  read of ours, which GNOME shows as a failed paste. A paste is a
   job: one that outlasts a quiet second is reported every 250 ms with bytes
   done, total and rate, until it ends. The client shows a bar with a cancel
   button over the video; the server, which has no window, posts a desktop
