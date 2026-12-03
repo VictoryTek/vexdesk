@@ -278,7 +278,7 @@ fn machine_name(endpoint: &Endpoint) -> &str {
 /// Title in the `Document — App` form used by GNOME apps, so the machine
 /// is what a task switcher shows first.
 fn window_title(endpoint: &Endpoint) -> String {
-    format!("{} — VexDesk", machine_name(endpoint))
+    format!("{} — Gliff", machine_name(endpoint))
 }
 
 /// The one window: a header with a tab per machine and the address bar, the
@@ -286,7 +286,7 @@ fn window_title(endpoint: &Endpoint) -> String {
 fn build_ui(app: &adw::Application, cli: &Cli) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("VexDesk")
+        .title("Gliff")
         .default_width(1280)
         .default_height(760)
         .build();
@@ -1002,7 +1002,7 @@ fn show_nothing(ui: &Rc<App>) {
     release_pressed_keys(ui);
     let previous = ui.active.take();
     revoke_local_offer(previous.as_ref(), ui.cli.no_clipboard);
-    ui.window.set_title(Some("VexDesk"));
+    ui.window.set_title(Some("Gliff"));
     show_status(ui, "Not connected");
     ui.stats.set_text("");
     ui.frame.clear();
