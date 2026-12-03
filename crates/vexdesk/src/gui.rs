@@ -29,6 +29,10 @@ const EDGE: f32 = 2.0;
 const LEAVE_MARGIN: f32 = 8.0;
 /// The tab bar's slide, in seconds: GTK's revealer.
 const SLIDE: f32 = 0.25;
+/// How long a capture hint shows, as on Linux.
+const HINT_FOR: Duration = Duration::from_millis(2500);
+/// The end of that, over which it fades out.
+const HINT_FADE: Duration = Duration::from_millis(400);
 
 /// What the window shows: the tab bar, with the address bar, over the body.
 pub struct Scene<'a> {
@@ -100,8 +104,44 @@ pub struct Gui {
     /// The tab bar is in place: always out of fullscreen, and in it while
     /// slid in.
     bar_shown: bool,
+    /// The note at the bottom of the picture, while it shows.
+    hint: Option<Hint>,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
+}
+
+/// A note for the user at the bottom of the picture, and when it was given.
+struct Hint {
+    text: String,
+    since: Instant,
+}
+
+/// Show `text` from `now` in place of any older hint, whose time then no
+/// longer counts.
+fn show_hint(slot: &mut Option<Hint>, text: &str, now: Instant) {
+    *slot = Some(Hint {
+        text: text.to_owned(),
+        since: now,
+    });
+}
+
+/// The hint showing at `now`, and how long it has left. One whose time is up
+/// is gone.
+fn hint_at(slot: &mut Option<Hint>, now: Instant) -> Option<(&str, Duration)> {
+    let since = slot.as_ref()?.since;
+    match (since + HINT_FOR).checked_duration_since(now) {
+        Some(left) if !left.is_zero() => Some((&slot.as_ref()?.text, left)),
+        _ => {
+            *slot = None;
+            None
+        }
+    }
+}
+
+/// How opaque a hint with `left` to go is: whole, then fading out over its
+/// last moments.
+fn hint_opacity(left: Duration) -> f32 {
+    (left.as_secs_f32() / HINT_FADE.as_secs_f32()).min(1.0)
 }
 
 /// The texture the remote picture is uploaded into.
@@ -156,8 +196,15 @@ impl Gui {
             modifiers: ModifiersState::empty(),
             show_stats: false,
             bar_shown: false,
+            hint: None,
             repaint_at: None,
         })
+    }
+
+    /// Show `text` at the bottom of the picture for a few seconds, in place
+    /// of any hint showing.
+    pub fn show_hint(&mut self, text: &str) {
+        show_hint(&mut self.hint, text, Instant::now());
     }
 
     /// Let egui see a window event (size, scale, theme, focus, pointer).
@@ -283,6 +330,7 @@ impl Gui {
         // As on Linux, in use means focused.
         let in_use = self.typing;
         let shown = &mut self.bar_shown;
+        let hint = hint_at(&mut self.hint, Instant::now());
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             let header = Palette::of(ui.visuals().dark_mode).header;
@@ -308,10 +356,12 @@ impl Gui {
                     });
             }
             let stats = scene.stats.filter(|line| *stats_on && !line.is_empty());
-            match &mut scene.body {
+            // Where the hint goes: over the picture, or the message in its
+            // place, as on Linux.
+            let hint_area = match &mut scene.body {
                 Body::Picture(fit) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
-                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         if let Some(id) = video {
                             let fit = view::snap(fit);
                             let ppp = f64::from(ui.ctx().pixels_per_point());
@@ -326,19 +376,21 @@ impl Gui {
                             stats_overlay(ui, line);
                         }
                     });
+                    Some(panel.response.rect)
                 }
                 Body::Message(text) => {
                     // As on Linux: dim white over the black where the picture goes.
                     let frame = egui::Frame::NONE
                         .fill(Color32::BLACK)
                         .inner_margin(egui::Margin::same(24));
-                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         let size = ui.style().text_styles[&egui::TextStyle::Body].size * 1.15;
                         let text = egui::RichText::new(*text)
                             .size(size)
                             .color(Color32::from_white_alpha(179));
                         ui.centered_and_justified(|ui| ui.label(text));
                     });
+                    Some(panel.response.rect)
                 }
                 Body::Password {
                     prompt,
@@ -348,7 +400,11 @@ impl Gui {
                     egui::CentralPanel::default().show(ui, |ui| {
                         password_prompt(ui, prompt, *retry, typed, &mut action);
                     });
+                    None
                 }
+            };
+            if let (Some(area), Some((text, left))) = (hint_area, hint) {
+                hint_toast(ui, area, text, left);
             }
             if full && slide > 0.0 {
                 overlay_bar(ui, slide, frame, |ui| {
@@ -698,6 +754,43 @@ fn stats_overlay(ui: &egui::Ui, line: &str) {
     painter.galley(at + egui::vec2(6.0, 6.0), galley, Color32::WHITE);
 }
 
+/// A hint with `left` to go, as on Linux: white text on a dark pill at the
+/// bottom center of `area`, over the picture.
+fn hint_toast(ui: &egui::Ui, area: Rect, text: &str, left: Duration) {
+    // Drawn again for each step of the fade, else when it begins.
+    if left > HINT_FADE {
+        ui.ctx().request_repaint_after(left - HINT_FADE);
+    } else {
+        ui.ctx().request_repaint();
+    }
+    let opacity = hint_opacity(left);
+    let size = ui.style().text_styles[&egui::TextStyle::Body].size;
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(size),
+        Color32::WHITE.gamma_multiply(opacity),
+    );
+    let pad = egui::vec2(14.0, 6.0);
+    let rect = Rect::from_center_size(
+        Pos2::new(
+            area.center().x,
+            area.bottom() - 24.0 - galley.size().y / 2.0 - pad.y,
+        ),
+        galley.size() + pad * 2.0,
+    );
+    // Above the body's panel, below the fullscreen tab bar.
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::unique("hint"),
+    ));
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(u8::MAX),
+        Color32::from_black_alpha(179).gamma_multiply(opacity),
+    );
+    painter.galley(rect.min + pad, galley, Color32::WHITE);
+}
+
 /// A paste that takes a while: a bar, and Cancel to stop it.
 fn paste_progress(ui: &mut egui::Ui, machine: &str, p: &Progress, action: &mut Option<Action>) {
     let hint = format!("Pasting {}: {}", p.label, describe(p));
@@ -865,6 +958,24 @@ mod tests {
 
     fn ch(c: &str) -> Key {
         Key::Character(c.into())
+    }
+
+    #[test]
+    fn a_newer_hint_wins_over_the_older_ones_timer() {
+        let t0 = Instant::now();
+        let mut hint = None;
+        show_hint(&mut hint, "first", t0);
+        assert_eq!(hint_at(&mut hint, t0), Some(("first", HINT_FOR)));
+        let later = t0 + HINT_FOR - HINT_FADE / 2;
+        show_hint(&mut hint, "second", later);
+        assert_eq!(hint_at(&mut hint, later), Some(("second", HINT_FOR)));
+        // The first one's fade and end do not touch the second.
+        let (text, left) = hint_at(&mut hint, t0 + HINT_FOR).expect("shown");
+        assert_eq!((text, hint_opacity(left)), ("second", 1.0));
+        let (_, left) = hint_at(&mut hint, later + HINT_FOR - HINT_FADE / 2).expect("fading");
+        assert!(hint_opacity(left) > 0.0 && hint_opacity(left) < 1.0);
+        assert_eq!(hint_at(&mut hint, later + HINT_FOR), None);
+        assert!(hint.is_none());
     }
 
     #[test]
