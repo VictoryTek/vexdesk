@@ -271,6 +271,35 @@ impl Machines {
         true
     }
 
+    /// Move `machine`'s tab to just before `target`'s, or just after it with
+    /// `after`, and save the remembered Machines in the tabs' order, as the
+    /// Linux Viewer's `move_tab`. Only remembered Machines move: false for
+    /// any other, or onto itself.
+    pub fn move_tab(&mut self, machine: &str, target: &str, after: bool) -> bool {
+        let is_remembered = |m: &str| self.config.machines.iter().any(|r| r == m);
+        if machine == target || !is_remembered(machine) || !is_remembered(target) {
+            return false;
+        }
+        let at = |tabs: &[(String, Status)], name: &str| tabs.iter().position(|(m, _)| m == name);
+        let (Some(from), Some(_)) = (at(&self.tabs, machine), at(&self.tabs, target)) else {
+            return false;
+        };
+        let moved = self.tabs.remove(from);
+        let to = at(&self.tabs, target).unwrap() + usize::from(after);
+        self.tabs.insert(to, moved);
+        // Remembered in the order the tabs show, which connects finishing
+        // out of order can have parted from.
+        let remembered = std::mem::take(&mut self.config.machines);
+        self.config.machines = self
+            .tabs
+            .iter()
+            .map(|(m, _)| m.clone())
+            .filter(|m| remembered.contains(m))
+            .collect();
+        self.save();
+        true
+    }
+
     /// A worker's news about `machine`'s Session. A connected Machine is
     /// remembered and recorded as open. As in the Linux Viewer, a Session
     /// that ends by itself stays open, to come back at the next launch;
@@ -410,6 +439,10 @@ mod tests {
 
     fn tabs(m: &Machines) -> Vec<(String, Status)> {
         m.tabs().map(|(n, s)| (n.to_owned(), s.clone())).collect()
+    }
+
+    fn names(m: &Machines) -> Vec<String> {
+        m.tabs().map(|(n, _)| n.to_owned()).collect()
     }
 
     #[test]
@@ -703,6 +736,40 @@ mod tests {
         m.connect("b");
         assert!(m.forget("a"));
         assert_eq!(m.shown(), Some("b"));
+    }
+
+    #[test]
+    fn a_dragged_tab_moves_before_or_after_the_target_and_is_saved() {
+        let file = TempConfig::new("move");
+        write_config(&file, "machines = [\"a\", \"b\", \"c\", \"d\"]\n");
+        let mut m = Machines::load(file.path());
+        assert!(m.move_tab("d", "b", false));
+        assert_eq!(names(&m), ["a", "d", "b", "c"]);
+        assert!(m.move_tab("a", "c", true));
+        assert_eq!(names(&m), ["d", "b", "c", "a"]);
+        // Onto itself, or with a Machine not remembered: nothing moves.
+        m.connect("new");
+        assert!(!m.move_tab("b", "b", true));
+        assert!(!m.move_tab("new", "d", false));
+        assert!(!m.move_tab("d", "new", true));
+        assert_eq!(names(&m), ["d", "b", "c", "a", "new"]);
+        // The order survives a restart.
+        assert_eq!(names(&Machines::load(file.path())), ["d", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_move_saves_the_order_the_tabs_show() {
+        let file = TempConfig::new("move-order");
+        write_config(&file, "machines = [\"c\"]\n");
+        let mut m = Machines::load(file.path());
+        m.connect("a");
+        m.connect("b");
+        // b comes up first, so it is remembered before a.
+        m.set_status("b", Status::Connected);
+        m.set_status("a", Status::Connected);
+        assert!(m.move_tab("c", "b", true));
+        assert_eq!(names(&m), ["a", "b", "c"]);
+        assert_eq!(names(&Machines::load(file.path())), ["a", "b", "c"]);
     }
 
     fn write_config(file: &TempConfig, text: &str) {
