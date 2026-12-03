@@ -189,6 +189,24 @@ pub fn paint_next(painter: &egui::Painter, c: Pos2, color: Color32) {
     painter.line_segment([c + egui::vec2(d - 4.5, 4.5), c + egui::vec2(d, 0.0)], s);
 }
 
+/// `utilities-system-monitor-symbolic`, a screen with a pulse on it,
+/// centered at `c`.
+pub fn paint_monitor(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let screen = egui::Rect::from_center_size(c, Vec2::new(14.0, 12.0));
+    painter.rect_stroke(screen, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+    let pulse = [
+        (-5.0, 1.0),
+        (-2.0, 1.0),
+        (-0.5, -2.5),
+        (1.5, 3.0),
+        (3.0, 1.0),
+        (5.0, 1.0),
+    ]
+    .map(|(x, y)| c + egui::vec2(x, y));
+    painter.add(egui::Shape::line(pulse.to_vec(), s));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

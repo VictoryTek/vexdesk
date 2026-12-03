@@ -147,8 +147,18 @@ pub struct FakeWindow {
 
 impl FakeWindow {
     /// The next event the session sent the window.
+    ///
+    /// Per-second stats are skipped: a slow run may send them anywhere.
     pub async fn event(&mut self) -> UiEvent {
-        tokio::time::timeout(WAIT, self.events.recv())
+        let event = async {
+            loop {
+                match self.events.recv().await {
+                    Some(UiEvent::Stats(_)) => {}
+                    other => return other,
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, event)
             .await
             .expect("no event reached the window")
             .expect("the session's event channel closed")
