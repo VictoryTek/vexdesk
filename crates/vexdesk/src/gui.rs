@@ -96,7 +96,8 @@ pub struct Gui {
     modifiers: ModifiersState,
     /// The stats toggle is on.
     show_stats: bool,
-    /// In fullscreen, the tab bar is slid in.
+    /// The tab bar is in place: always out of fullscreen, and in it while
+    /// slid in.
     bar_shown: bool,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
@@ -253,7 +254,7 @@ impl Gui {
     }
 
     /// Whether the fullscreen tab bar is slid in over the picture, so the
-    /// pointer there is the window's.
+    /// pointer there is the window's. Out of fullscreen it means nothing.
     pub fn bar_shown(&self) -> bool {
         self.bar_shown
     }
@@ -286,12 +287,13 @@ impl Gui {
             let frame = egui::Frame::NONE
                 .fill(header)
                 .inner_margin(egui::Margin::symmetric(6, 0));
-            *shown = full
-                && bar_shown(
-                    *shown,
-                    ui.input(|i| i.pointer.hover_pos()).map(|p| p.y),
-                    in_use,
-                );
+            // Out of fullscreen it is in place, so on entering it stays while
+            // the address bar is in use, keeping the field's focus, or while
+            // the pointer is on it; else it slides away.
+            *shown = !full || {
+                let pointer_y = ui.input(|i| i.pointer.hover_pos()).map(|p| p.y);
+                bar_shown(*shown, pointer_y, in_use)
+            };
             let slide =
                 ui.ctx()
                     .animate_bool_with_time(egui::Id::unique("tab bar slide"), *shown, SLIDE);
@@ -346,21 +348,10 @@ impl Gui {
                     });
                 }
             }
-            // In fullscreen the tab bar slides down over the picture.
             if full && slide > 0.0 {
-                let width = ui.ctx().content_rect().width();
-                egui::Area::new(egui::Id::unique("fullscreen tabs"))
-                    .order(egui::Order::Foreground)
-                    .constrain(false)
-                    .fade_in(false)
-                    .fixed_pos(Pos2::new(0.0, (slide - 1.0) * TAB_BAR))
-                    .show(ui.ctx(), |ui| {
-                        frame.show(ui, |ui| {
-                            ui.set_width(width - 12.0);
-                            ui.set_height(TAB_BAR);
-                            bar_contents(ui, &scene, address, stats_on, &mut action);
-                        });
-                    });
+                overlay_bar(ui, slide, frame, |ui| {
+                    bar_contents(ui, &scene, address, stats_on, &mut action)
+                });
             }
         });
         self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
@@ -416,6 +407,32 @@ fn clipboard_has_text() -> bool {
 #[cfg(not(windows))]
 fn clipboard_has_text() -> bool {
     true
+}
+
+/// In fullscreen, the tab bar sliding down over the picture, `slide` of the
+/// way in.
+fn overlay_bar(ui: &egui::Ui, slide: f32, frame: egui::Frame, add: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.ctx().content_rect().width();
+    let focused = ui.memory(|m| m.has_focus(address_id()));
+    let sizing = egui::Area::new(egui::Id::unique("fullscreen tabs"))
+        .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
+        .fixed_pos(Pos2::new(0.0, (slide - 1.0) * TAB_BAR))
+        .show(ui.ctx(), |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(width - frame.inner_margin.sum().x);
+                ui.set_height(TAB_BAR);
+                add(ui);
+            });
+            ui.is_sizing_pass()
+        })
+        .inner;
+    // Its first showing is an invisible sizing pass, whose disabled widgets
+    // drop the keyboard focus: the address bar gets it back.
+    if sizing && focused {
+        ui.memory_mut(|m| m.request_focus(address_id()));
+    }
 }
 
 /// The tab bar's contents: the toggles at the right end, as on Linux, and
@@ -929,6 +946,31 @@ mod tests {
         assert!(bar_shown(true, Some(500.0), true));
         assert!(bar_shown(true, None, true));
         assert!(!bar_shown(false, Some(500.0), true));
+    }
+
+    #[test]
+    fn the_address_bar_keeps_its_focus_when_the_bar_first_slides_over() {
+        let ctx = egui::Context::default();
+        let mut typed = String::from("me@");
+        let field = |ui: &mut egui::Ui, typed: &mut String| {
+            ui.add(egui::TextEdit::singleline(typed).id(address_id()));
+        };
+        // Out of fullscreen, focused in the panel.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                field(ui, &mut typed);
+                ui.memory_mut(|m| m.request_focus(address_id()));
+            });
+            out.textures_delta.clear();
+        }
+        // Fullscreen: the overlay's first frames.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                overlay_bar(ui, 1.0, egui::Frame::NONE, |ui| field(ui, &mut typed));
+            });
+            out.textures_delta.clear();
+            assert!(ctx.memory(|m| m.has_focus(address_id())));
+        }
     }
 
     #[test]
