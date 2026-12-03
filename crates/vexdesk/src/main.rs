@@ -184,6 +184,7 @@ fn run() -> anyhow::Result<ExitCode> {
         fatal: None,
         grab,
         released: false,
+        capture_hinted: false,
         layout: layout_tx,
     };
     match cli {
@@ -337,6 +338,9 @@ struct App {
     /// The user gave the keyboard back with the release hotkey; a click in
     /// the window takes it again.
     released: bool,
+    /// The release hotkey's hint has shown, which it does once per window
+    /// on the first grab, as on Linux.
+    capture_hinted: bool,
     /// The window's Windows keyboard layout, which the Sessions follow.
     layout: watch::Sender<String>,
 }
@@ -824,14 +828,26 @@ impl App {
     /// Start grabbing the keyboard if the shown Session is up, the user has
     /// not given the keyboard back, the address bar is not in use, and the
     /// window has the focus.
-    fn grab_if_ready(&self) {
+    fn grab_if_ready(&mut self) {
         if self.shown_session().is_some_and(|s| s.connected)
             && !self.released
             && !self.typing()
             && self.window.as_ref().is_some_and(|w| w.has_focus())
         {
             self.grab.set_active(true);
+            if !self.capture_hinted {
+                self.capture_hinted = true;
+                self.show_hint("Shortcuts captured — Shift+Esc to release");
+            }
         }
+    }
+
+    /// Show `text` at the bottom of the picture for a few seconds.
+    fn show_hint(&mut self, text: &str) {
+        if let Some(gui) = &mut self.gui {
+            gui.show_hint(text);
+        }
+        self.redraw_soon();
     }
 
     fn title(&self) -> String {
@@ -839,9 +855,6 @@ impl App {
             Some(machine) => format!("VexDesk - {machine}"),
             None => "VexDesk".to_owned(),
         };
-        if self.released && self.on_session() {
-            title.push_str(" (keys released, click to capture)");
-        }
         if let Some(notice) = self.shown_session().and_then(|s| s.notice.as_ref()) {
             title.push_str(" - ");
             title.push_str(notice);
@@ -947,7 +960,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Session(id, event) => (id, event),
             AppEvent::GrabReleased => {
                 self.released = true;
-                self.update_title();
+                self.show_hint("Shortcuts released — click the screen to capture again");
                 // A focus event queued before this may have turned the hook
                 // back on.
                 self.grab.set_active(false);
@@ -1109,7 +1122,6 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 if pressed && self.released {
                     self.released = false;
-                    self.update_title();
                     self.grab_if_ready();
                 }
                 let Some(button) = keys::evdev_button(button) else {
