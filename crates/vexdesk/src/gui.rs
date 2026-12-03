@@ -110,30 +110,40 @@ pub struct Gui {
     pub repaint_at: Option<Instant>,
 }
 
-/// A note for the user at the bottom of the picture, and when it came.
+/// A note for the user at the bottom of the picture, and when it first
+/// showed there.
 struct Hint {
     text: String,
-    since: Instant,
+    since: Option<Instant>,
 }
 
 /// Show `text` in place of any older hint, whose time then no longer counts.
-fn show_hint(slot: &mut Option<Hint>, text: &str, now: Instant) {
+fn show_hint(slot: &mut Option<Hint>, text: &str) {
     *slot = Some(Hint {
         text: text.to_owned(),
-        since: now,
+        since: None,
     });
 }
 
-/// The hint showing at `now`, and how opaque it is: whole, then fading out
-/// over its last moments.
-fn hint_at(slot: &Option<Hint>, now: Instant) -> Option<(&str, f32)> {
-    let hint = slot.as_ref()?;
-    let left = (hint.since + HINT_FOR).checked_duration_since(now)?;
-    if left.is_zero() {
-        return None;
+/// The hint to draw over the picture at `now`, and how long it has left: its
+/// time starts the first time it is drawn, so a hint given before the first
+/// picture still shows in full. One whose time is up is gone.
+fn hint_at(slot: &mut Option<Hint>, now: Instant) -> Option<(&str, Duration)> {
+    let hint = slot.as_mut()?;
+    let since = *hint.since.get_or_insert(now);
+    match (since + HINT_FOR).checked_duration_since(now) {
+        Some(left) if !left.is_zero() => Some((&slot.as_ref()?.text, left)),
+        _ => {
+            *slot = None;
+            None
+        }
     }
-    let opacity = (left.as_secs_f32() / HINT_FADE.as_secs_f32()).min(1.0);
-    Some((&hint.text, opacity))
+}
+
+/// How opaque a hint with `left` to go is: whole, then fading out over its
+/// last moments.
+fn hint_opacity(left: Duration) -> f32 {
+    (left.as_secs_f32() / HINT_FADE.as_secs_f32()).min(1.0)
 }
 
 /// The texture the remote picture is uploaded into.
@@ -196,7 +206,7 @@ impl Gui {
     /// Show `text` at the bottom of the picture for a few seconds, in place
     /// of any hint showing.
     pub fn show_hint(&mut self, text: &str) {
-        show_hint(&mut self.hint, text, Instant::now());
+        show_hint(&mut self.hint, text);
     }
 
     /// Let egui see a window event (size, scale, theme, focus, pointer).
@@ -322,8 +332,10 @@ impl Gui {
         // As on Linux, in use means focused.
         let in_use = self.typing;
         let shown = &mut self.bar_shown;
-        let now = Instant::now();
-        let hint = hint_at(&self.hint, now);
+        let hint = match scene.body {
+            Body::Picture(_) if video.is_some() => hint_at(&mut self.hint, Instant::now()),
+            _ => None,
+        };
         let mut action = None;
         let mut out = self.ctx.run_ui(input, |ui| {
             let header = Palette::of(ui.visuals().dark_mode).header;
@@ -366,8 +378,16 @@ impl Gui {
                         if let Some(line) = stats {
                             stats_overlay(ui, line);
                         }
-                        if let Some((text, opacity)) = hint {
+                        if let Some((text, left)) = hint {
+                            let opacity = hint_opacity(left);
                             hint_toast(ui, text, opacity);
+                            // Drawn again for each step of the fade, else
+                            // when it begins.
+                            if opacity < 1.0 {
+                                ui.ctx().request_repaint();
+                            } else {
+                                ui.ctx().request_repaint_after(left - HINT_FADE);
+                            }
                         }
                     });
                 }
@@ -400,17 +420,6 @@ impl Gui {
                 });
             }
         });
-        match hint {
-            // Drawn again for each step of the fade, else when it begins.
-            Some((_, opacity)) if opacity < 1.0 => self.ctx.request_repaint(),
-            Some(_) => {
-                let fade_at = self.hint.as_ref().map(|h| h.since + HINT_FOR - HINT_FADE);
-                if let Some(wait) = fade_at.and_then(|at| at.checked_duration_since(now)) {
-                    self.ctx.request_repaint_after(wait);
-                }
-            }
-            None => self.hint = None,
-        }
         self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
         for command in std::mem::take(&mut out.platform_output.commands) {
             if let egui::OutputCommand::CopyText(text) = command {
@@ -953,15 +962,27 @@ mod tests {
     fn a_newer_hint_wins_over_the_older_ones_timer() {
         let t0 = Instant::now();
         let mut hint = None;
-        show_hint(&mut hint, "first", t0);
-        assert_eq!(hint_at(&hint, t0), Some(("first", 1.0)));
+        show_hint(&mut hint, "first");
+        assert_eq!(hint_at(&mut hint, t0), Some(("first", HINT_FOR)));
         let later = t0 + HINT_FOR - HINT_FADE / 2;
-        show_hint(&mut hint, "second", later);
+        show_hint(&mut hint, "second");
+        assert_eq!(hint_at(&mut hint, later), Some(("second", HINT_FOR)));
         // The first one's fade and end do not touch the second.
-        assert_eq!(hint_at(&hint, t0 + HINT_FOR), Some(("second", 1.0)));
-        let (_, fading) = hint_at(&hint, later + HINT_FOR - HINT_FADE / 2).expect("fading");
-        assert!(fading > 0.0 && fading < 1.0);
-        assert_eq!(hint_at(&hint, later + HINT_FOR), None);
+        let (text, left) = hint_at(&mut hint, t0 + HINT_FOR).expect("shown");
+        assert_eq!((text, hint_opacity(left)), ("second", 1.0));
+        let (_, left) = hint_at(&mut hint, later + HINT_FOR - HINT_FADE / 2).expect("fading");
+        assert!(hint_opacity(left) > 0.0 && hint_opacity(left) < 1.0);
+        assert_eq!(hint_at(&mut hint, later + HINT_FOR), None);
+        assert!(hint.is_none());
+    }
+
+    #[test]
+    fn a_hint_given_before_the_picture_shows_in_full_once_drawn() {
+        let t0 = Instant::now();
+        let mut hint = None;
+        show_hint(&mut hint, "captured");
+        let drawn = t0 + Duration::from_secs(10);
+        assert_eq!(hint_at(&mut hint, drawn), Some(("captured", HINT_FOR)));
     }
 
     #[test]
