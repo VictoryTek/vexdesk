@@ -6,13 +6,10 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-if ! cargo fmt --all --check >/dev/null; then
-    echo "pre-push: rustfmt would change files; run: cargo fmt --all" >&2
-    exit 1
-fi
-
 unset NIX_LDFLAGS NIX_CFLAGS_LINK NIX_CFLAGS_COMPILE PKG_CONFIG_PATH
-if ! timeout 15m nix develop -c cargo clippy -p vexdesk --all-targets --locked -q -- -D warnings </dev/null; then
-    echo "pre-push: clippy failed for vexdesk" >&2
+if ! timeout 15m nix develop -c bash -c '
+    cargo fmt --all --check >/dev/null || { echo "pre-push: rustfmt would change files; run: cargo fmt --all" >&2; exit 1; }
+    cargo clippy -p vexdesk --all-targets --locked -q -- -D warnings || { echo "pre-push: clippy failed for vexdesk" >&2; exit 1; }
+' </dev/null; then
     exit 1
 fi

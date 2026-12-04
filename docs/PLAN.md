@@ -2,12 +2,12 @@
 
 ## Status
 
-Update this table when a step finishes. Past results and decisions, and every section named in quotes on this page, are in [`docs/history/plan-log.md`](history/plan-log.md); read the one you need, not the whole log.
+Update this table when a step finishes. Past results and decisions are in [`docs/history/plan-log.md`](history/plan-log.md), and so is each result or finding the table and milestones name in quotes; read the section you need, not the whole log.
 
 | Step | State | Notes |
 |---|---|---|
 | Fork, flake, branch model | done | Fork is `VictoryTek/gliff`. The `upstream` mirror branch is optional and not published; GNOME work lives on `main`. |
-| M0 feasibility spike | done, gate passed with a limit | Works unlocked; a locked screen blocks it. Sunshine is replaced anyway (decision). Spike code is in `~/Projects/gliff-spike` on one machine only, not in this repo; its findings are in the log below. |
+| M0 feasibility spike | done, gate passed with a limit | Works unlocked; a locked screen blocks it. Sunshine is replaced anyway (decision). Spike code is in `~/Projects/gliff-spike` on one machine only, not in this repo; its findings are in "M0 result" in the log. |
 | M1 Nix packaging | done, one gate item waived | Package builds, 275 tests pass. Hyprland-to-Hyprland run not done (no Hyprland host); assumed to work. |
 | M2 the seam | done, one gate item waived | `scripts/check.sh` passes (276 tests). `scripts/e2e.sh` not run (no Hyprland session); assumed to pass. |
 | M3 GNOME backend | **in progress**: steps 1 `gnome-ipc`, 2a `gnome-capture` (shared memory), 3 `gnome-input`, 4 `gnome-clipboard` and 5 virtual output, keep-awake and wake-from-idle, and the `GnomeBackend` wiring into `gliff-server` done; 2b dmabuf: capture side done and verified on the NVIDIA desktop (see "M3 step 2b result, part 1"); the server runs on the GPU pipeline on GNOME (see "M3 step 2b result, part 2"); then M4 (viewer on GNOME) | Steps: 1 `gnome-ipc` (done), 2a `gnome-capture` (done), 2b dmabuf with modifier negotiation (done and verified on NVIDIA, server included), 3 `gnome-input` (done; keymap forwarding added later, see "Keyboard layouts on GNOME"), 4 `gnome-clipboard` (done), 5 virtual output, keep-awake and wake-from-idle (done), then the `GnomeBackend` wiring (done; `gliff-server` runs on GNOME, on the GPU pipeline where the GPU allows it, otherwise on the CPU pipeline). |
@@ -101,7 +101,7 @@ Gate per step: a probe command (extend `gliff-probe`) proves the step on a real 
 5. **Reconnect.** Needs the shell. A dropped link brings the Session back by itself, with the same retries as the Linux viewer; after that the tab says "Disconnected" and a click tries again. It uses the password kept in memory, and asks again only if that fails. **Built (#11):** 5 tries 1.5 s apart, also when the first connect fails, as in the Linux viewer. No `RequestKeyframe` is sent: each reconnect starts a fresh `gliff-server`, which opens with a keyframe. Checked by eye on Windows 2026-12-01: unplugging the network and restoring it brings the Session back without a password prompt; after 5 tries the tab says Disconnected and a click connects.
 6. **Clipboard: files and images.** The transfers use upstream's engine in `gliff-transport/src/clipboard/` and need no UI. The progress bar and cancel need the shell. The `walk` path fix and the unused-`mut` fix from step 0 are already carried in `files.rs`. A change to upstream-owned clipboard code follows the rules above.
 
-**M6 — Sync automation.** The weekly upstream-merge CI job and the "needs GNOME mirror" label described above.
+**M6 — Sync automation.** The weekly upstream-merge CI job and the "needs GNOME mirror" label, described in "How we keep it in sync with upstream" in the log.
 
 ## Rule: keep upstream files in sync-able shape
 
