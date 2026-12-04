@@ -412,8 +412,10 @@ impl Gui {
                     retry,
                     typed,
                 } => {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        password_prompt(ui, prompt, *retry, typed, &mut action);
+                    let machine = scene.shown.unwrap_or_default();
+                    let frame = egui::Frame::NONE.fill(Color32::BLACK);
+                    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                        password_prompt(ui, machine, prompt, *retry, typed, &mut action);
                     });
                     None
                 }
@@ -913,48 +915,77 @@ fn pulse_at(t: f64) -> f32 {
     there * (1.0 - PULSE_BLOCK)
 }
 
-/// ssh's question, with the failure above it when it asks again. Enter or
-/// Connect answers.
+/// The password dialog's title, as the Linux askpass helper's.
+const DIALOG_TITLE: &str = "Enter your Secure Shell passphrase:";
+
+/// ssh's question in a dialog over the tab body, with the failure above it
+/// when it asks again. Enter or OK answers; Escape, Cancel or the close
+/// button stops the connect.
 fn password_prompt(
     ui: &mut egui::Ui,
+    machine: &str,
     prompt: &str,
     retry: bool,
     typed: &mut String,
     action: &mut Option<Action>,
 ) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() / 3.0).max(0.0));
-        if retry {
-            ui.colored_label(ui.visuals().error_fg_color, "Wrong password. Try again.");
-            ui.add_space(8.0);
-        }
-        ui.label(prompt.trim());
-        ui.add_space(8.0);
-        let mut answer = false;
-        ui.horizontal(|ui| {
-            let width = 320.0_f32.min(ui.available_width() - 90.0).max(120.0);
-            ui.add_space(((ui.available_width() - width - 90.0) / 2.0).max(0.0));
-            // egui copies nothing out of a password, but Cut still deletes.
-            ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Cut)));
-            let field = ui.add(
-                egui::TextEdit::singleline(typed)
-                    .password(true)
-                    .desired_width(width),
-            );
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                answer = true;
+    // As on Linux, where ssh's askpass helper pops up a small dialog over
+    // the black tab: ssh's prompt, a Password field, Cancel and OK.
+    let mut open = true;
+    let mut answer = false;
+    let mut cancel = false;
+    // Wide enough for the whole title and the close button after it: egui's
+    // default width cuts the title short. A minimum, not a default, so the
+    // dialog widens again after the window was squeezed.
+    let font = egui::TextStyle::Heading.resolve(ui.style());
+    let title = ui
+        .fonts_mut(|f| f.layout_no_wrap(DIALOG_TITLE.into(), font, Color32::WHITE))
+        .size()
+        .x;
+    egui::Window::new(DIALOG_TITLE)
+        .id(egui::Id::unique(DIALOG_TITLE))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .min_width((title + 72.0).min(ui.max_rect().width()))
+        .constrain_to(ui.max_rect())
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            if retry {
+                ui.colored_label(ui.visuals().error_fg_color, "Wrong password. Try again.");
             }
-            if ui.memory(|m| m.focused().is_none()) {
-                field.request_focus();
-            }
-            if ui.button("Connect").clicked() {
-                answer = true;
-            }
+            ui.label(prompt.trim());
+            ui.horizontal(|ui| {
+                ui.label("Password:");
+                // egui copies nothing out of a password, but Cut still deletes.
+                ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Cut)));
+                let field = ui.add(
+                    egui::TextEdit::singleline(typed)
+                        .password(true)
+                        .desired_width(200.0),
+                );
+                if field.lost_focus() {
+                    answer |= ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+                }
+                if ui.memory(|m| m.focused().is_none()) {
+                    field.request_focus();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    answer |= ui.button("OK").clicked();
+                    cancel |= ui.button("Cancel").clicked();
+                });
+            });
         });
-        if answer {
-            *action = Some(Action::Answer);
-        }
-    });
+    if answer {
+        *action = Some(Action::Answer);
+    } else if cancel || !open {
+        // Cancelling ends the connect, as the Stop on its tab does.
+        *action = Some(Action::Stop(machine.to_owned()));
+    }
 }
 
 /// Whether the fullscreen tab bar is slid in, from whether it was, the
@@ -1129,6 +1160,110 @@ mod tests {
             (false, F1),
             (false, Enter)
         ]));
+    }
+
+    /// Run the password dialog for `ana@box` over frames of key presses,
+    /// typing `text` first, and give the last action it asked for and
+    /// where the dialog is.
+    fn run_dialog(body: Rect, text: &str, keys: &[egui::Key]) -> (Option<Action>, Rect, f32) {
+        let ctx = egui::Context::default();
+        let mut typed = String::new();
+        let mut action = None;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frames = std::iter::once(vec![])
+            .chain(std::iter::once(vec![egui::Event::Text(text.into())]))
+            .chain(keys.iter().map(|&k| vec![key(k)]));
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                    password_prompt(ui, "ana@box", "Password:", false, &mut typed, &mut action);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(typed, text);
+        let dialog = ctx.memory(|m| m.area_rect(egui::Id::unique(DIALOG_TITLE)));
+        (action, dialog.expect("the dialog is up"), title_width(&ctx))
+    }
+
+    /// The title's width in the title bar's font.
+    fn title_width(ctx: &egui::Context) -> f32 {
+        let font = egui::TextStyle::Heading.resolve(&ctx.global_style());
+        ctx.fonts_mut(|f| f.layout_no_wrap(DIALOG_TITLE.into(), font, Color32::WHITE))
+            .size()
+            .x
+    }
+
+    #[test]
+    fn the_password_dialog_widens_again_with_the_window() {
+        let ctx = egui::Context::default();
+        let mut typed = String::new();
+        let mut action = None;
+        for width in [800.0, 300.0, 800.0, 800.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                password_prompt(ui, "ana@box", "Password:", false, &mut typed, &mut action);
+            });
+            out.textures_delta.clear();
+        }
+        let dialog = ctx.memory(|m| m.area_rect(egui::Id::unique(DIALOG_TITLE)));
+        let title = title_width(&ctx);
+        assert!(
+            dialog.unwrap().width() >= title + 60.0,
+            "{dialog:?} {title}"
+        );
+    }
+
+    fn press_in_dialog(text: &str, keys: &[egui::Key]) -> Option<Action> {
+        let body = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        run_dialog(body, text, keys).0
+    }
+
+    #[test]
+    fn the_password_dialog_fits_its_contents_centred_on_the_tab_body() {
+        let body = Rect::from_min_max(Pos2::new(0.0, 32.0), Pos2::new(800.0, 600.0));
+        let (_, dialog, title) = run_dialog(body, "", &[]);
+        // A small box: a title, the prompt, the field and the buttons.
+        assert!(dialog.height() < 160.0, "{dialog:?}");
+        // The whole title shows, with the close button after it.
+        // Its margins and the close button take 60 more (measured by eye).
+        assert!(dialog.width() >= title + 60.0, "{dialog:?} {title}");
+        assert!(
+            (dialog.center().y - body.center().y).abs() < 1.0,
+            "{dialog:?}"
+        );
+        assert!(
+            (dialog.center().x - body.center().x).abs() < 1.0,
+            "{dialog:?}"
+        );
+    }
+
+    #[test]
+    fn the_password_dialog_answers_on_enter_and_stops_on_escape() {
+        assert!(matches!(
+            press_in_dialog("secret", &[egui::Key::Enter]),
+            Some(Action::Answer)
+        ));
+        assert!(matches!(
+            press_in_dialog("x", &[egui::Key::Escape]),
+            Some(Action::Stop(m)) if m == "ana@box"
+        ));
+        assert!(press_in_dialog("x", &[]).is_none());
     }
 
     /// Draw the paste box over `area` for two frames, the second with a
