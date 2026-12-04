@@ -1639,7 +1639,7 @@ async fn soak(c: &mut Client, pid: u32, secs: u64) -> bool {
     ];
     // Each size always comes with the same scale: Mutter keeps the scale a
     // virtual monitor first had at a size and gives it back when the size
-    // returns, whatever scale is asked for then (see docs/PLAN.md).
+    // returns, whatever scale is asked for then (see docs/history/plan-log.md).
     let mut healthy = true;
     let Some(first) = usage(pid) else {
         return fail("soak", "cannot read the server's /proc entry");

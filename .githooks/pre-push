@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# A quick gate before a push: rustfmt for the workspace and Linux clippy for
+# vexdesk (seconds when warm). The full checks are scripts/check-local.sh
+# (Linux) and scripts/winvm.sh check (Windows); CI runs both.
+# Turn it on once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if ! cargo fmt --all --check >/dev/null; then
+    echo "pre-push: rustfmt would change files; run: cargo fmt --all" >&2
+    exit 1
+fi
+
+unset NIX_LDFLAGS NIX_CFLAGS_LINK NIX_CFLAGS_COMPILE PKG_CONFIG_PATH
+if ! timeout 15m nix develop -c cargo clippy -p vexdesk --all-targets --locked -q -- -D warnings </dev/null; then
+    echo "pre-push: clippy failed for vexdesk" >&2
+    exit 1
+fi
