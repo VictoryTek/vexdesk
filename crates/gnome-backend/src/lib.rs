@@ -279,7 +279,7 @@ impl Backend for GnomeBackend {
     /// scale the mode supports (none that would leave under 800x480 logical
     /// pixels), so the session reads the scale back from `list_outputs`. A new
     /// scale at the same size does nothing on Mutter; the session then keeps
-    /// the scale it had. See docs/PLAN.md.
+    /// the scale it had. See docs/history/plan-log.md.
     fn set_mode(&self, name: &str, width: u32, height: u32, _hz: u32, scale: f32) -> Result<()> {
         let held = self.held(name).ok_or_else(|| anyhow!("no output {name}"))?;
         let Held::Virtual(v) = held else {

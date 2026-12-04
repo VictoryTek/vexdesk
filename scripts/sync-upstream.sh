@@ -32,7 +32,7 @@ UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-main}"
 # the backend must act on all merge without a conflict. So whole crates are
 # listed, not file names: the Hyprland crates, the server, the viewer, the
 # probe, the protocol, the Vulkan crate (it holds our dmabuf code), and the
-# workspace manifests (see docs/PLAN.md, "Upstream sync").
+# workspace manifests (see docs/history/plan-log.md, "Upstream sync").
 NEEDS_MIRROR='^crates/(hypr-[^/]+|gliff-server|gliff|gliff-probe|gliff-proto|gliff-vk)/|^Cargo\.(toml|lock)$'
 
 summary=""

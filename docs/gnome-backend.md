@@ -2,8 +2,8 @@
 
 gliff's server can serve a GNOME (Mutter) desktop as well as Hyprland. This
 page covers the GNOME side only; the design shared by both is in
-`docs/architecture.md`, and the work plan and its results are in
-`docs/PLAN.md`.
+`docs/architecture.md`, and the work plan is in `docs/PLAN.md`
+and its results are in `docs/history/plan-log.md`.
 
 GNOME has no public API for this. The backend uses Mutter's private D-Bus
 interfaces (`org.gnome.Mutter.RemoteDesktop`, `ScreenCast`, `DisplayConfig`),
@@ -60,7 +60,7 @@ the mirror mode). Without it Mutter skips any frame that comes less than
 1/maximum after the last one, and for a monitor its own maximum is the
 monitor's refresh rate, which on a 60 Hz monitor cost about a third of the
 frames (38 to 40 of 59 a second, seen on the NVIDIA desktop; see "A changing
-screen and a client that stops reading, on GNOME" in `docs/PLAN.md`). A
+screen and a client that stops reading, on GNOME" in `docs/history/plan-log.md`). A
 monitor now streams at the display's rate (59.4 a second measured on a 60 Hz
 monitor, shared memory and dmabuf alike). Every such format is followed by
 the same format without the request, so a Mutter whose monitor offer cannot
@@ -68,7 +68,7 @@ meet it (46's starts at 1, where a fixed 0 leaves nothing in common) takes the
 plain one and streams as before, at about two thirds of the display's rate. A
 format Mutter hands back to fix the modifier keeps the request only if what it
 handed back allows 0. Only 50.6 has run; 46 was emulated there (see "Mutter 46
-and the frame rate" in `docs/PLAN.md`).
+and the frame rate" in `docs/history/plan-log.md`).
 
 A virtual monitor (`--headless`) is offered no maximum at all: Mutter gives the
 new monitor the refresh rate it finds there, so naming 0 makes a 0 Hz monitor
@@ -146,7 +146,7 @@ active source, and `sources` gives the groups' order. Both are read with the
 `dconf` command (it must be on the server's `PATH`, as `loginctl` is),
 `mru-sources` every 200 ms while the server has more than one layout (a
 single-layout server starts no process). A key typed within about 200 ms after
-a switch is still sent for the old layout. The layout probe was run on a real desktop with `us` and `de`; the results and what they leave out are in "The layout in use on a multi-layout server" in `docs/PLAN.md`. Keys held are let go when a switch
+a switch is still sent for the old layout. The layout probe was run on a real desktop with `us` and `de`; the results and what they leave out are in "The layout in use on a multi-layout server" in `docs/history/plan-log.md`. Keys held are let go when a switch
 changes how keys go. The first MRU entry is taken as the keymap's group only
 when the keymap agrees: input sources are not per window, every source is an
 `xkb` one, no two are the same, there are at most three, the stored list is
@@ -157,7 +157,7 @@ missing, slow or failing), the earlier rule stands: the viewer's layout is
 compared with each of the server's, key codes if it is one of them, so a viewer
 on the server's second layout while the first is active is typed with the first
 (`us` active typed `yz` for `zy`, measured; see "Several layouts on the server"
-in `docs/PLAN.md`). Not covered: a switch made while IBus was not ready is not
+in `docs/history/plan-log.md`). Not covered: a switch made while IBus was not ready is not
 written by the Shell, so a stored list left stale that way is believed.
 
 Layouts are compared on every key except the extension keys (F13 and up, media,
@@ -290,7 +290,7 @@ fails on a resize without the stream asked for and a frame, or on growth beyond 
 cycle, which is a tolerance and not a leak detector (a first 8-minute run on
 the NVIDIA desktop showed no growth, a 5-minute one with per-cycle samples
 held flat to 4 kB, and a one-hour run, 1086 resizes, ended 76 kB above its
-591-second sample; see "Soak" in `docs/PLAN.md`; several hours have not been
+591-second sample; see "Soak" in `docs/history/plan-log.md`; several hours have not been
 run).
 
 ## The viewer on GNOME
@@ -308,7 +308,7 @@ show up when you use it:
   Started from a terminal or over ssh as plain `gliff`, GNOME does not match
   the window to the file and asks again on every launch. No viewer change
   is needed, and the viewer sets no application id. Checked on the NVIDIA
-  desktop; see "The shortcut prompt on GNOME" in `docs/PLAN.md`.
+  desktop; see "The shortcut prompt on GNOME" in `docs/history/plan-log.md`.
 - Do not run the viewer and `gliff-server` on the same desktop with the
   clipboard on: both sides then share one clipboard, each sees the other's
   copy as new, and the bridge ping-pongs (about 4,600 requests in four
@@ -338,7 +338,7 @@ show up when you use it:
   ignored by Mutter until the size changes, and in our runs a size the screen
   already had at another scale came back with that earlier scale (the stream
   and the pointer mapping follow the scale Mutter applied). See "Scale (HiDPI) on GNOME" in
-  `docs/PLAN.md`.
+  `docs/history/plan-log.md`.
 
 ## Keeping up with upstream
 
