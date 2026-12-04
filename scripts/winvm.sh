@@ -129,7 +129,7 @@ Remove-Item -ErrorAction SilentlyContinue "$w\desk-done.txt"
 $a = @(Get-Content "$w\desk-args.txt" | Where-Object { $_ -ne '' })
 $ErrorActionPreference = 'Stop'
 $global:LASTEXITCODE = 0
-try { & "$w\desk-job.ps1" @a *> "$w\desk-out.txt"; $code = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 } }
+try { & "$w\desk-job.ps1" @a *> "$w\desk-out.txt"; $ok = $?; $code = if ($ok) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } }
 catch { $_ | Out-File -Append "$w\desk-out.txt"; $code = 1 }
 "$code" | Out-File "$w\desk-done.txt"
 EOF
