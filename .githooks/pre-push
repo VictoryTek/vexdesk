@@ -4,6 +4,22 @@
 # (Linux) and scripts/winvm.sh check (Windows); CI runs both.
 # Turn it on once per clone: git config core.hooksPath .githooks
 set -euo pipefail
+
+# Tags only: nothing to check (a release tag points at checked commits).
+tags_only=1
+while read -r _ _ remote_ref _; do
+    case $remote_ref in refs/tags/*) ;; *) tags_only=0 ;; esac
+done
+[ "$tags_only" = 1 ] && exit 0
+
+# A sandboxed client (the Flatpak GitHub Desktop) has neither on its PATH.
+# Skip rather than block; CI runs the same checks.
+for tool in git nix; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "pre-push: $tool not found, skipping the checks (CI still runs them)" >&2
+        exit 0
+    fi
+done
 cd "$(git rev-parse --show-toplevel)"
 
 unset NIX_LDFLAGS NIX_CFLAGS_LINK NIX_CFLAGS_COMPILE PKG_CONFIG_PATH
