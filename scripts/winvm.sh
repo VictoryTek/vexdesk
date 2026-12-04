@@ -10,7 +10,10 @@
 #   scripts/winvm.sh sh '<cmd>'         run a cmd.exe command line on the VM
 #   scripts/winvm.sh ps <file.ps1> [args...]    run a PowerShell script over ssh (no desktop)
 #   scripts/winvm.sh desk <file.ps1> [args...]  run it in the signed-in desktop session
-#                                       (windows, input, screenshots); prints its output
+#                                       (windows, input, screenshots); prints its output.
+#                                       A failed native command fails the job only if
+#                                       the job ends `exit $LASTEXITCODE`; probe one
+#                                       with stderr hidden inside cmd (`cmd /c "x 2>nul"`)
 #   scripts/winvm.sh shot [out.png]     screenshot of the VM's desktop
 #   scripts/winvm.sh pull <remote> <local>      copy files back (remote is home-relative)
 #
