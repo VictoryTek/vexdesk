@@ -595,7 +595,7 @@ Asked: do the changes so far still let us merge upstream as it changes? Answer: 
 This fork merges omacom's `main` regularly, so our features must not make that merge harder.
 
 - New code goes in new crates and new files (`gliff-backend`, `gnome-*`, `hypr_backend.rs`, `backend.rs`, `nix/`, `flake.nix`, `docs/gnome-backend.md`).
-- An upstream-owned file is edited only when there is no other way, with the smallest change that works (one line where possible). No reformatting, renaming or tidying of upstream code. Upstream docs (`docs/architecture.md`, ...) are not edited, and `README.md` only by the short note listed below; GNOME documentation goes in `docs/gnome-backend.md`.
+- An upstream-owned file is edited only when there is no other way, with the smallest change that works (one line where possible). No reformatting, renaming or tidying of upstream code. Upstream docs (`docs/architecture.md`, ...) and `README.md` are not edited; the fork's README is `.github/README.md`, which GitHub shows in place of the root one, and GNOME documentation goes in `docs/gnome-backend.md`.
 - Every upstream-owned file we edit is listed here with the reason. A new entry needs a reason too.
 - `Cargo.lock` is generated: after a merge, regenerate it instead of hand-merging.
 - To see the footprint at any time: `git diff --name-status upstream/main` (`M` rows are upstream files we changed).
@@ -613,7 +613,6 @@ Upstream files edited so far:
 | `crates/hypr-capture/src/lib.rs` | one more variant `Backing::External` of the private enum, a constant, and its arm in `with_mapped` and in `read_bgra` (7 lines; approved 2026-11-19, additive only) | a dmabuf that PipeWire owns has no GBM object and no memfd; the GPU imports it from `DmabufInfo`, the CPU cannot read it. Its constructor `CaptureBuffer::from_dmabuf` is in `external.rs`. |
 | `crates/gliff-vk/src/device.rs` | one new public function `Gpu::dmabuf_modifiers` (about 40 lines, nothing else touched; approved 2026-11-19) | PipeWire's producer picks the modifier, so the consumer must offer the list Vulkan can import; `modifier_properties` is crate-private |
 | `.github/actions/setup/action.yml` | two words added to the pacman package list: `pipewire clang` (approved 2026-11-19, additive only) | CI builds in an Arch container; `gnome-capture` needs libpipewire, and its bindgen needs clang, so CI could not compile the workspace without them |
-| `README.md` | a four-line note under the introduction and one line under Requirements, saying this fork is adding GNOME support (asked for by the fork's owner 2026-11-21, additive only) | so a reader of the fork knows the remote machine may be GNOME; the rest of the README is upstream's and still says Hyprland only |
 | `crates/gliff-transport/src/clipboard/files.rs` | `walk` joins path components with `/` instead of `Path::to_str`; one `cfg_attr` for an unused `mut` on non-unix (2026-11-25; Sol round 1 approved) | on Windows the wire path came out as `photos\a.txt`, while the wire format uses `/`; found by M7 step 0 |
 | `Cargo.lock` | generated | follows the lines above |
 
