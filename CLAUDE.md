@@ -8,6 +8,11 @@ codec. Run it before merging changes to the video pipeline. See
 `docs/architecture.md` for the design and `docs/development.md` for the
 build and the testing tools.
 
+On this machine run `scripts/check-local.sh` in place of `scripts/check.sh`,
+and judge it by its exit code. Windows checks, builds, installs and
+screenshots for `vexdesk` go through `scripts/winvm.sh` (the Windows VM);
+read its header first.
+
 When reporting information to me, be extremely concise, using plain language and sacrifice grammar for the sake of concision.
 
 ## Agent skills
