@@ -934,12 +934,21 @@ fn password_prompt(
     let mut open = true;
     let mut answer = false;
     let mut cancel = false;
+    // Wide enough for the whole title and the close button after it: egui's
+    // default width cuts the title short. A minimum, not a default, so the
+    // dialog widens again after the window was squeezed.
+    let font = egui::TextStyle::Heading.resolve(ui.style());
+    let title = ui
+        .fonts_mut(|f| f.layout_no_wrap(DIALOG_TITLE.into(), font, Color32::WHITE))
+        .size()
+        .x;
     egui::Window::new(DIALOG_TITLE)
         .id(egui::Id::unique(DIALOG_TITLE))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .movable(false)
+        .min_width((title + 72.0).min(ui.max_rect().width()))
         .constrain_to(ui.max_rect())
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ui.ctx(), |ui| {
@@ -1156,7 +1165,7 @@ mod tests {
     /// Run the password dialog for `ana@box` over frames of key presses,
     /// typing `text` first, and give the last action it asked for and
     /// where the dialog is.
-    fn run_dialog(body: Rect, text: &str, keys: &[egui::Key]) -> (Option<Action>, Rect) {
+    fn run_dialog(body: Rect, text: &str, keys: &[egui::Key]) -> (Option<Action>, Rect, f32) {
         let ctx = egui::Context::default();
         let mut typed = String::new();
         let mut action = None;
@@ -1185,7 +1194,39 @@ mod tests {
         }
         assert_eq!(typed, text);
         let dialog = ctx.memory(|m| m.area_rect(egui::Id::unique(DIALOG_TITLE)));
-        (action, dialog.expect("the dialog is up"))
+        (action, dialog.expect("the dialog is up"), title_width(&ctx))
+    }
+
+    /// The title's width in the title bar's font.
+    fn title_width(ctx: &egui::Context) -> f32 {
+        let font = egui::TextStyle::Heading.resolve(&ctx.global_style());
+        ctx.fonts_mut(|f| f.layout_no_wrap(DIALOG_TITLE.into(), font, Color32::WHITE))
+            .size()
+            .x
+    }
+
+    #[test]
+    fn the_password_dialog_widens_again_with_the_window() {
+        let ctx = egui::Context::default();
+        let mut typed = String::new();
+        let mut action = None;
+        for width in [800.0, 300.0, 800.0, 800.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                password_prompt(ui, "ana@box", "Password:", false, &mut typed, &mut action);
+            });
+            out.textures_delta.clear();
+        }
+        let dialog = ctx.memory(|m| m.area_rect(egui::Id::unique(DIALOG_TITLE)));
+        let title = title_width(&ctx);
+        assert!(
+            dialog.unwrap().width() >= title + 60.0,
+            "{dialog:?} {title}"
+        );
     }
 
     fn press_in_dialog(text: &str, keys: &[egui::Key]) -> Option<Action> {
@@ -1196,9 +1237,12 @@ mod tests {
     #[test]
     fn the_password_dialog_fits_its_contents_centred_on_the_tab_body() {
         let body = Rect::from_min_max(Pos2::new(0.0, 32.0), Pos2::new(800.0, 600.0));
-        let (_, dialog) = run_dialog(body, "", &[]);
+        let (_, dialog, title) = run_dialog(body, "", &[]);
         // A small box: a title, the prompt, the field and the buttons.
         assert!(dialog.height() < 160.0, "{dialog:?}");
+        // The whole title shows, with the close button after it.
+        // Its margins and the close button take 60 more (measured by eye).
+        assert!(dialog.width() >= title + 60.0, "{dialog:?} {title}");
         assert!(
             (dialog.center().y - body.center().y).abs() < 1.0,
             "{dialog:?}"
