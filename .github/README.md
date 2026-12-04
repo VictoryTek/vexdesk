@@ -49,10 +49,30 @@ Install the server on the remote machine and a viewer on yours.
 
 Download `vexdesk-<version>-x86_64-windows.msi` from the
 [latest release](https://github.com/VictoryTek/vexdesk/releases/latest) and
-run it. It installs for your user only, with no admin prompt.
+run it. It installs to `C:\Program Files\VexDesk` and asks once for admin
+rights.
 
-> The MSI isn't signed yet. If SmartScreen warns, choose **More info** →
-> **Run anyway**.
+> **The Windows viewer is not signed, and won't be.** Microsoft Defender may
+> flag `vexdesk.exe` as a trojan (a false positive) and quarantine it right
+> after install. To keep it, exclude the install folder from Defender, either:
+>
+> - **at install:** tick *Add a Defender exclusion for the install folder*
+>   in the installer (off by default), or pass `DEFENDER_EXCLUSION=1` to a
+>   silent install from an elevated terminal
+>   (`msiexec /i vexdesk-<version>-x86_64-windows.msi /qn DEFENDER_EXCLUSION=1`); or
+> - **by hand:** Windows Security → Virus & threat protection → Manage
+>   settings → Exclusions → Add an exclusion → Folder →
+>   `C:\Program Files\VexDesk`.
+>
+> The exclusion covers that folder only; uninstalling VexDesk removes it,
+> whichever way it was added. Where
+> Defender's settings are managed or locked, the installer's checkbox has no
+> effect: add the exclusion by hand or ask your administrator.
+>
+> SmartScreen also warns on first run: choose **More info** → **Run anyway**.
+
+Upgrading from 0.3.0 or earlier (installed per user): uninstall that first
+in Settings → Apps, or the old copy stays beside the new one.
 
 Needs the Windows OpenSSH client, which ships with Windows 10 and 11.
 

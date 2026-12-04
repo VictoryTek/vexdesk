@@ -90,7 +90,9 @@ install() {
     local ps=$tmp/install.ps1
     cat >"$ps" <<'EOF'
 $ErrorActionPreference = 'Stop'
-$dir = "$env:LOCALAPPDATA\Programs\VexDesk"
+# Per-machine after 0.3.0 (#64); per-user before.
+$dir = "$env:ProgramFiles\VexDesk"
+if (-not (Test-Path $dir)) { $dir = "$env:LOCALAPPDATA\Programs\VexDesk" }
 $new = "$env:USERPROFILE\vexdesk-target\release\vexdesk.exe"
 $prev = "$dir\vexdesk.prev.exe"
 $staged = "$dir\vexdesk.new.exe"
