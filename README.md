@@ -1,21 +1,10 @@
-# VexDesk
+# gliff
 
-[![CI](https://github.com/VictoryTek/vexdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/VictoryTek/vexdesk/actions/workflows/ci.yml)
-
-VexDesk is a fork of [gliff](https://github.com/omacom/gliff) by Kevin
-McConnell. It adds a GNOME (Mutter) backend for the remote machine and a
-native Windows viewer, `vexdesk`. Everything else is gliff, and this fork
-keeps merging gliff's changes: the internal crates and the `gliff` and
-`gliff-server` programs keep their names so that those merges stay clean, and
-the rest of this README still says gliff for them.
+[![CI](https://github.com/omacom/gliff/actions/workflows/ci.yml/badge.svg)](https://github.com/omacom/gliff/actions/workflows/ci.yml)
 
 gliff is a remote desktop for Hyprland. It shows the Hyprland session of
 another machine in a window on yours, and all it needs between the two is
 ssh: no open ports, no accounts, no relay.
-
-> **GNOME support is in this fork.** The remote machine can also run a
-> GNOME (Mutter) session, not only Hyprland. It is work in progress; see
-> [docs/gnome-backend.md](docs/gnome-backend.md) for what works so far.
 
 Text stays sharp. Most remote desktops send video with halved colour
 resolution, which blurs coloured text; gliff sends full-resolution colour
@@ -37,7 +26,6 @@ both ends, and falls back to the CPU on machines where it cannot.
 ## Requirements
 
 - Hyprland on both machines, with a session running on the remote one.
-  (In this fork the remote one may also be a GNOME session, in progress.)
 - ssh access from your machine to the remote one.
 - For GPU video: an AMD or Intel GPU with its Vulkan and VA-API drivers
   (on Arch, `vulkan-radeon` and `mesa` for AMD, or `vulkan-intel` and
@@ -70,46 +58,6 @@ bin/install
 This uses the current checkout, including fixes newer than the last release.
 
 To build from source, see [docs/development.md](docs/development.md).
-
-### Windows viewer
-
-`vexdesk` is a native Windows viewer for a `gliff-server` remote (tested
-against GNOME):
-video, mouse, keyboard, clipboard (text, pictures and files) and cursor.
-Super and Alt+Tab go to the remote; Shift+Esc gives the keyboard back to
-Windows and a click takes it again. It needs the Windows OpenSSH client (built into Windows 10 and 11).
-The viewer has no console window, so for now it logs in with an ssh key or
-agent only; a password prompt in the app comes later. With no address it
-opens with the address bar in the tab bar, as on Linux; `vexdesk user@host` opens that
-Machine's tab, in the window already open if the app runs. Errors show in
-the tab, the Machines are kept in
-`%APPDATA%\VexDesk\config.toml` (the Linux viewer's format), and the log is
-`%LOCALAPPDATA%\VexDesk\vexdesk.log`.
-
-To install it, download `vexdesk-<version>-x86_64-windows.msi` from the
-[latest `win-v*` release](https://github.com/VictoryTek/vexdesk/releases) and
-run it. It installs for your user only, to `%LOCALAPPDATA%\Programs\VexDesk`,
-with no admin prompt, and adds Start menu and desktop shortcuts; uninstall it
-from Apps & Features (Settings, Apps). The MSI is not signed, so on first
-install SmartScreen warns of an unknown publisher: choose "More info", then
-"Run anyway".
-
-Pushing a tag `win-v<version>` (say `win-v0.1.0`) builds and publishes the
-MSI and `vexdesk-<version>-x86_64-windows.zip`. These tags are the viewer's own and
-leave `Cargo.toml` and upstream's `v*` tags alone. To install and upgrade the
-MSI with winget instead, run this in the checkout, in PowerShell:
-
-```
-winget settings --enable LocalManifestFiles    # once, in an elevated terminal
-.\scripts\winget-install.ps1                   # the latest release; run again to upgrade
-```
-
-SmartScreen warns as above each time winget runs the MSI. If an earlier
-version of the script installed the portable zip (the `vexdesk` command), the
-script uninstalls it first, so one copy is left.
-
-Or build it from source: `cargo run --release -p vexdesk -- user@host`.
-Not yet in the Windows viewer: non-US keyboard layouts.
 
 ## Use
 
