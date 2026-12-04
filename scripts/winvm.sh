@@ -18,6 +18,7 @@
 # change it); on the VM it sits in C:\ProgramData\ssh\administrators_authorized_keys.
 # Every command exits non-zero on failure: judge it by the exit code.
 set -euo pipefail
+shopt -s inherit_errexit
 cd "$(dirname "$0")/.."
 
 VM=${VEXDESK_VM:?set VEXDESK_VM=user@host for the Windows VM}
@@ -89,13 +90,16 @@ $ErrorActionPreference = 'Stop'
 $dir = "$env:LOCALAPPDATA\Programs\VexDesk"
 $new = "$env:USERPROFILE\vexdesk-target\release\vexdesk.exe"
 $prev = "$dir\vexdesk.prev.exe"
+$staged = "$dir\vexdesk.new.exe"
+Copy-Item -Force $new $staged
+$a = (Get-FileHash $new).Hash; $b = (Get-FileHash $staged).Hash
+if ($a -ne $b) { throw "the copied exe does not match the build" }
 if (Test-Path $prev) {
     try { Remove-Item $prev } catch { $prev = "$dir\vexdesk.prev-$(Get-Date -Format yyyyMMddHHmmss).exe" }
 }
 if (Test-Path "$dir\vexdesk.exe") { Rename-Item "$dir\vexdesk.exe" (Split-Path -Leaf $prev) }
-Copy-Item $new "$dir\vexdesk.exe"
-$a = (Get-FileHash $new).Hash; $b = (Get-FileHash "$dir\vexdesk.exe").Hash
-if ($a -ne $b) { throw "installed exe does not match the build" }
+try { Rename-Item $staged vexdesk.exe }
+catch { if (Test-Path $prev) { Rename-Item $prev vexdesk.exe }; throw }
 "installed $dir\vexdesk.exe sha256 $($b.Substring(0, 12))"
 if (Get-Process vexdesk -ErrorAction SilentlyContinue) { "vexdesk is running the old build: restart it" }
 EOF
@@ -123,7 +127,9 @@ desk() {
 $w = "$env:USERPROFILE\winvm"
 Remove-Item -ErrorAction SilentlyContinue "$w\desk-done.txt"
 $a = @(Get-Content "$w\desk-args.txt" | Where-Object { $_ -ne '' })
-try { & "$w\desk-job.ps1" @a *> "$w\desk-out.txt"; $code = if ($?) { 0 } else { 1 } }
+$ErrorActionPreference = 'Stop'
+$global:LASTEXITCODE = 0
+try { & "$w\desk-job.ps1" @a *> "$w\desk-out.txt"; $code = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 } }
 catch { $_ | Out-File -Append "$w\desk-out.txt"; $code = 1 }
 "$code" | Out-File "$w\desk-done.txt"
 EOF
@@ -163,9 +169,21 @@ cmd=${1:-}
 shift || true
 case $cmd in
 sync) sync ;;
-check) sync && cargo_vm "$(ci_steps)" ;;
-build) sync && build ;;
-install) sync && build && install ;;
+check)
+    steps=$(ci_steps)
+    [ -n "$steps" ] || { echo "winvm: no cargo steps found in windows.yml" >&2; exit 1; }
+    sync
+    cargo_vm "$steps"
+    ;;
+build)
+    sync
+    build
+    ;;
+install)
+    sync
+    build
+    install
+    ;;
 sh) vm "$@" ;;
 ps) run_ps "$@" ;;
 desk) desk "$@" ;;

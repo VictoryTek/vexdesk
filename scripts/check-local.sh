@@ -8,7 +8,4 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 unset NIX_LDFLAGS NIX_CFLAGS_LINK NIX_CFLAGS_COMPILE PKG_CONFIG_PATH
-if [ -n "${IN_NIX_SHELL:-}" ]; then
-    exec scripts/check.sh "$@"
-fi
 exec nix develop -c scripts/check.sh "$@"
