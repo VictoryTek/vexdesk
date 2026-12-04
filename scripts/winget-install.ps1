@@ -4,9 +4,17 @@
 
 .DESCRIPTION
   Downloads vexdesk-<version>-x86_64-windows.msi from the repo's win-v<version>
-  release, writes a winget manifest for it (type wix, per user) and runs
+  release, writes a winget manifest for it (type wix, per machine) and runs
   `winget install --manifest`. The MSI adds the Start menu and desktop
-  shortcuts. Run it again with a newer -Version to upgrade.
+  shortcuts and asks once for admin rights. Run it again with a newer
+  -Version to upgrade.
+
+  vexdesk.exe is not signed, and Defender may quarantine it. -DefenderExclusion
+  has the MSI add a Defender exclusion for its install folder (the silent
+  install never shows the MSI's checkbox for it). Uninstalling removes it.
+
+  Releases up to 0.3.0 installed per user; that copy is uninstalled first,
+  as an MSI cannot upgrade across the two.
 
   Earlier versions of this script installed the zip as a winget portable
   package; that copy is uninstalled first, so only the MSI's is left.
@@ -17,6 +25,7 @@
 .EXAMPLE
   .\scripts\winget-install.ps1              # the latest release
   .\scripts\winget-install.ps1 -Version 0.2.0
+  .\scripts\winget-install.ps1 -DefenderExclusion
 #>
 param(
     [string]$Version,
@@ -25,7 +34,9 @@ param(
     # the manifest still names the release URL).
     [string]$MsiFile,
     # Write and validate the manifest, but do not install.
-    [switch]$ManifestOnly
+    [switch]$ManifestOnly,
+    # Pass DEFENDER_EXCLUSION=1 to the MSI.
+    [switch]$DefenderExclusion
 )
 $ErrorActionPreference = 'Stop'
 
@@ -48,6 +59,12 @@ if (-not $Version) {
     $Version = $latest.tag_name -replace '^win-v', ''
 }
 $msiName = "vexdesk-$Version-x86_64-windows.msi"
+# Releases up to 0.3.0 are per-user MSIs with no Defender option.
+$perUser = [version]$Version -le [version]'0.3.0'
+if ($perUser -and $DefenderExclusion) {
+    Write-Error "-DefenderExclusion needs a release after 0.3.0"
+}
+$scope = if ($perUser) { "Scope: user" } else { "Scope: machine`nElevationRequirement: elevatesSelf" }
 $url = "https://github.com/$Repo/releases/download/win-v$Version/$msiName"
 
 # winget reads every file in the manifest folder as a manifest, so the MSI
@@ -88,13 +105,14 @@ ManifestType: defaultLocale
 ManifestVersion: $schema
 "@
 # The UpgradeCode is the one in packaging/windows/vexdesk.wxs.
+$upgradeCode = '{DD4FDBAE-F7CA-4F91-9185-88F92AE456E3}'
 Set-Content (Join-Path $manifests "$id.installer.yaml") -Encoding utf8 @"
 PackageIdentifier: $id
 PackageVersion: $Version
 InstallerType: wix
-Scope: user
+$scope
 AppsAndFeaturesEntries:
-- UpgradeCode: '{DD4FDBAE-F7CA-4F91-9185-88F92AE456E3}'
+- UpgradeCode: '$upgradeCode'
 Installers:
 - Architecture: x64
   InstallerUrl: $url
@@ -119,6 +137,18 @@ Get-ChildItem $uninstall -ErrorAction SilentlyContinue | Where-Object {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-winget install --manifest $manifests --accept-source-agreements --disable-interactivity
+# Remove a per-user MSI install from a release up to 0.3.0.
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$t = $installer.GetType()
+foreach ($code in $t.InvokeMember('RelatedProducts', 'GetProperty', $null, $installer, @($upgradeCode))) {
+    if (-not $perUser -and $t.InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($code, 'AssignmentType')) -eq '0') {
+        Write-Host "Removing the per-user VexDesk an earlier release installed"
+        $p = Start-Process msiexec -ArgumentList '/x', $code, '/qn' -Wait -PassThru
+        if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+    }
+}
+
+$custom = if ($DefenderExclusion) { @('--custom', 'DEFENDER_EXCLUSION=1') } else { @() }
+winget install --manifest $manifests --accept-source-agreements --disable-interactivity @custom
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "Installed. Start VexDesk from the Start menu or the desktop."

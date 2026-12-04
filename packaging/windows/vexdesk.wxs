@@ -1,55 +1,134 @@
 <!--
-  The VexDesk MSI: a per-user install (no admin prompt) to
-  %LOCALAPPDATA%\Programs\VexDesk, with a Start menu shortcut, a desktop
-  shortcut and an Apps & Features entry. It is unsigned.
+  The VexDesk MSI: a per-machine install (one admin prompt) to
+  C:\Program Files\VexDesk, with a Start menu shortcut, a desktop shortcut
+  and an Apps & Features entry. It is unsigned.
+
+  vexdesk.exe is unsigned, and Defender's ML detection may quarantine it. An
+  opt-in checkbox (or DEFENDER_EXCLUSION=1 on a silent install) adds a
+  Defender exclusion for the install folder only; uninstalling removes it.
+  Where Defender's settings are locked (Tamper Protection, policy) the change
+  fails quietly and the install goes on; the MSI log has the output.
 
   Built by .github/workflows/windows.yml on a win-v* tag, from the checkout's
-  root after a release build of vexdesk, with WiX 5:
+  root after a release build of vexdesk, with WiX 5 and its Util and UI
+  extensions:
 
-    wix build packaging/windows/vexdesk.wxs -arch x64 -d Version=0.1.0 -o vexdesk.msi
+    wix extension add -g WixToolset.Util.wixext/5.0.2 WixToolset.UI.wixext/5.0.2
+    wix build packaging/windows/vexdesk.wxs -arch x64 -d Version=0.1.0 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext -o vexdesk.msi
 
   Version is the tag's, and must be numbers only (say 0.1.0).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="VexDesk" Manufacturer="VictoryTek" Version="$(Version)"
-           UpgradeCode="dd4fdbae-f7ca-4f91-9185-88f92ae456e3" Scope="perUser">
+           UpgradeCode="dd4fdbae-f7ca-4f91-9185-88f92ae456e3" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer VexDesk is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="vexdesk.ico" SourceFile="crates\vexdesk\assets\vexdesk.ico" />
     <Property Id="ARPPRODUCTICON" Value="vexdesk.ico" />
 
-    <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="LocalPrograms" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="VexDesk" />
-      </Directory>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="VexDesk" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
 
-    <!-- Files and shortcuts in the user's profile each need an HKCU value
-         as their component's key path (ICE38), and created folders a
-         RemoveFolder (ICE64). -->
-    <Component Directory="INSTALLFOLDER" Guid="2404b221-74a3-4de1-9827-7939bfbdcad1">
-      <File Source="target\release\vexdesk.exe" />
+    <Component Directory="INSTALLFOLDER">
+      <File Source="target\release\vexdesk.exe">
+        <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="VexDesk"
+                  Description="Remote desktop viewer" WorkingDirectory="INSTALLFOLDER" Icon="vexdesk.ico" />
+        <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="VexDesk"
+                  Description="Remote desktop viewer" WorkingDirectory="INSTALLFOLDER" Icon="vexdesk.ico" />
+      </File>
       <File Source="LICENSE" />
-      <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
-      <RemoveFolder Id="RemoveLocalPrograms" Directory="LocalPrograms" On="uninstall" />
-      <RegistryValue Root="HKCU" Key="Software\VexDesk" Name="App" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Component>
-        <Shortcut Id="StartMenuShortcut" Name="VexDesk" Description="Remote desktop viewer"
-                  Target="[INSTALLFOLDER]vexdesk.exe" WorkingDirectory="INSTALLFOLDER" Icon="vexdesk.ico" />
-        <RegistryValue Root="HKCU" Key="Software\VexDesk" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </StandardDirectory>
+    <!-- Unset (off) unless the checkbox is ticked or the command line sets
+         it. Secure, so the elevated install sees the UI's value. -->
+    <Property Id="DEFENDER_EXCLUSION" Secure="yes" />
 
-    <StandardDirectory Id="DesktopFolder">
-      <Component>
-        <Shortcut Id="DesktopShortcut" Name="VexDesk" Description="Remote desktop viewer"
-                  Target="[INSTALLFOLDER]vexdesk.exe" WorkingDirectory="INSTALLFOLDER" Icon="vexdesk.ico" />
-        <RegistryValue Root="HKCU" Key="Software\VexDesk" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </StandardDirectory>
+    <!-- The exclusion must exist before vexdesk.exe is written, or the scan
+         on write removes it first. Return="ignore": a blocked change must
+         not fail the install. -->
+    <SetProperty Id="AddDefenderExclusion" Sequence="execute" Before="AddDefenderExclusion"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Add-MpPreference -ExclusionPath '[INSTALLFOLDER]'&quot;" />
+    <SetProperty Id="UndoDefenderExclusion" Sequence="execute" Before="UndoDefenderExclusion"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Remove-MpPreference -ExclusionPath '[INSTALLFOLDER]'&quot;" />
+    <SetProperty Id="RemoveDefenderExclusion" Sequence="execute" Before="RemoveDefenderExclusion"
+                 Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Remove-MpPreference -ExclusionPath '[INSTALLFOLDER]'&quot;" />
+
+    <CustomAction Id="AddDefenderExclusion" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="UndoDefenderExclusion" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveDefenderExclusion" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="UndoDefenderExclusion" Before="AddDefenderExclusion"
+              Condition="DEFENDER_EXCLUSION=&quot;1&quot; AND NOT REMOVE" />
+      <Custom Action="AddDefenderExclusion" Before="InstallFiles"
+              Condition="DEFENDER_EXCLUSION=&quot;1&quot; AND NOT REMOVE" />
+      <!-- Not on the uninstall a major upgrade runs: the exclusion stays. -->
+      <Custom Action="RemoveDefenderExclusion" Before="InstallFinalize"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- WixUI_InstallDir's sequence with the license and folder pages
+         swapped for the Defender page: Welcome, Defender, Ready. -->
+    <UI Id="VexDeskUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="DefenderDlg" Condition="NOT Installed" />
+
+      <Publish Dialog="DefenderDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="DefenderDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="DefenderDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Property Id="ARPNOMODIFY" Value="1" />
+
+      <Dialog Id="DefenderDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes" Text="VexDesk is not signed." />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Microsoft Defender" />
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+
+        <Control Id="Explain" Type="Text" X="20" Y="60" Width="330" Height="60" NoPrefix="yes"
+                 Text="Defender may remove this unsigned app. This adds an exclusion for the install folder only. Uninstalling VexDesk removes it.&#13;&#10;&#13;&#10;If your Defender settings are managed or locked, this has no effect; add the exclusion yourself or ask your administrator." />
+        <Control Id="Exclude" Type="CheckBox" X="20" Y="130" Width="330" Height="17" Property="DEFENDER_EXCLUSION" CheckBoxValue="1"
+                 Text="&amp;Add a Defender exclusion for the install folder" />
+      </Dialog>
+    </UI>
+    <UIRef Id="WixUI_Common" />
   </Package>
 </Wix>
