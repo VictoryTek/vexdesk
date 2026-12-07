@@ -1161,6 +1161,7 @@ mod tests {
                     serial: 1,
                     mime_types: vec!["text/plain".into()],
                     files: vec![],
+                    seen_server: None,
                 })
                 .await;
             assert!(matches!(
@@ -1237,6 +1238,7 @@ mod tests {
                 serial,
                 mime_types,
                 files,
+                ..
             } = server.recv().await
             else {
                 panic!("no offer of the file");
@@ -1267,6 +1269,7 @@ mod tests {
                 serial,
                 mime_types,
                 files,
+                ..
             } = server.recv().await
             else {
                 panic!("no offer of the picture");
@@ -1298,6 +1301,7 @@ mod tests {
                     serial: 7,
                     mime_types: vec![],
                     files: vec![b.clone()],
+                    seen_server: None,
                 })
                 .await;
             let files_only = Kinds {
@@ -1333,6 +1337,7 @@ mod tests {
                     serial: 8,
                     mime_types: vec!["image/png".into()],
                     files: vec![],
+                    seen_server: None,
                 })
                 .await;
             let image_only = Kinds {
@@ -1421,6 +1426,7 @@ mod tests {
                     serial: 2,
                     mime_types: vec![],
                     files: vec![folder],
+                    seen_server: None,
                 })
                 .await;
             assert!(matches!(
@@ -1454,6 +1460,7 @@ mod tests {
                     serial: 2,
                     mime_types: vec!["text/plain".into()],
                     files: vec![bad],
+                    seen_server: None,
                 })
                 .await;
             assert!(matches!(
@@ -1486,6 +1493,7 @@ mod tests {
                     serial: 3,
                     mime_types: vec![],
                     files: vec![big],
+                    seen_server: None,
                 })
                 .await;
             assert!(matches!(
@@ -1577,6 +1585,7 @@ mod tests {
                     serial: 4,
                     mime_types: vec![],
                     files,
+                    seen_server: None,
                 })
                 .await;
             assert!(matches!(

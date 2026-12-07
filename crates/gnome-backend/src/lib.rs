@@ -203,6 +203,11 @@ impl GnomeBackend {
 }
 
 impl Backend for GnomeBackend {
+    // A user has one GNOME session at a time.
+    fn name_scope(&self) -> String {
+        "gnome".into()
+    }
+
     fn list_outputs(&self) -> Result<Vec<OutputInfo>> {
         // Our virtual monitors go by the names the server gave them.
         let ours: HashMap<(String, String), String> = self

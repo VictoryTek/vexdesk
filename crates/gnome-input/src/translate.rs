@@ -7,7 +7,7 @@ use gnome_ipc::input::{AXIS_FINISH, AXIS_SOURCE_FINGER};
 use hypr_input::{Axis, InputCmd};
 
 use crate::active::ActiveLayout;
-use crate::keymap::ViewerKeys;
+use crate::keymap::{Mode, ViewerKeys};
 
 /// One RemoteDesktop input call.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +40,15 @@ pub enum Call {
     },
 }
 
+const CAPS_LOCK: u32 = 0xffe5;
+const NUM_LOCK: u32 = 0xff7f;
+
+/// A press and release. By symbol, so a server layout that moved the lock to
+/// another key still toggles it.
+fn tap(sym: u32) -> [Call; 2] {
+    [true, false].map(|pressed| Call::Keysym { sym, pressed })
+}
+
 /// Tracks held keys and buttons and the pointer's extent.
 #[derive(Debug)]
 pub struct Translator {
@@ -48,6 +57,10 @@ pub struct Translator {
     viewer: Option<ViewerKeys>,
     /// Whether the server's Num Lock is on, for a layout that arrives next.
     num_lock: bool,
+    /// Whether the server's Caps Lock is on.
+    server_caps: bool,
+    /// The viewer's Caps Lock, once it has said.
+    caps_lock: Option<bool>,
     /// The server's own keymap, once known, and which version of it this is.
     server: Option<String>,
     server_generation: u64,
@@ -64,6 +77,8 @@ impl Translator {
             keys: BTreeSet::new(),
             viewer: None,
             num_lock: true,
+            server_caps: false,
+            caps_lock: None,
             server: None,
             server_generation: 0,
             active: None,
@@ -77,6 +92,26 @@ impl Translator {
     /// layout that arrives later starts with the keypad in that state.
     pub fn set_num_lock(&mut self, on: bool) {
         self.num_lock = on;
+    }
+
+    /// The server's locks as they are now, to know which to toggle.
+    pub fn set_server_locks(&mut self, caps: bool, num: bool) {
+        self.server_caps = caps;
+        self.num_lock = num;
+    }
+
+    /// Put the server's Caps Lock where the viewer's keys need it: as the
+    /// viewer has it for key codes, off for symbols, which carry it already.
+    fn sync_caps(&mut self) -> Vec<Call> {
+        let Some(caps) = self.caps_lock else {
+            return Vec::new();
+        };
+        let want = caps && self.key_mode() != Some(Mode::Keysyms);
+        if want == self.server_caps {
+            return Vec::new();
+        }
+        self.server_caps = want;
+        tap(CAPS_LOCK).to_vec()
     }
 
     /// The server's keymap is `text` (version `generation`; `None` when not
@@ -116,7 +151,7 @@ impl Translator {
     }
 
     /// How keys are being sent, when a viewer layout has arrived.
-    pub fn key_mode(&self) -> Option<crate::keymap::Mode> {
+    pub fn key_mode(&self) -> Option<Mode> {
         self.viewer.as_ref().map(ViewerKeys::mode)
     }
 
@@ -215,10 +250,26 @@ impl Translator {
                 if self.viewer.as_ref().is_some_and(|v| v.text() == text) {
                     return Ok(Vec::new());
                 }
-                let next =
+                let mut next =
                     ViewerKeys::new(&text, self.num_lock, self.server.as_deref(), self.active)?;
-                let calls = self.release_keys();
+                if let Some(caps) = self.caps_lock {
+                    next.set_locks(caps, self.num_lock);
+                }
+                let mut calls = self.release_keys();
                 self.viewer = Some(next);
+                calls.extend(self.sync_caps());
+                calls
+            }
+            InputCmd::SetLocks { caps, num } => {
+                self.caps_lock = Some(caps);
+                if let Some(v) = &mut self.viewer {
+                    v.set_locks(caps, num);
+                }
+                let mut calls = self.sync_caps();
+                if num != self.num_lock {
+                    self.num_lock = num;
+                    calls.extend(tap(NUM_LOCK));
+                }
                 calls
             }
         })
@@ -1196,5 +1247,56 @@ mod tests {
             .translate(InputCmd::SetKeymap("xkb_keymap {}".into()))
             .unwrap_err();
         assert!(err.to_string().contains("keymap"));
+    }
+
+    const CAPS: u32 = 0xffe5;
+    const NUM: u32 = 0xff7f;
+
+    fn tap(s: u32) -> [Call; 2] {
+        [sym(s, true), sym(s, false)]
+    }
+
+    fn locks(t: &mut Translator, server: (bool, bool), caps: bool, num: bool) -> Vec<Call> {
+        t.set_server_locks(server.0, server.1);
+        t.translate(InputCmd::SetLocks { caps, num }).unwrap()
+    }
+
+    #[test]
+    fn locks_that_differ_from_the_servers_are_toggled_there() {
+        let mut t = Translator::new((100, 100));
+        assert!(locks(&mut t, (false, true), false, true).is_empty());
+        assert_eq!(locks(&mut t, (false, true), true, true), tap(CAPS));
+        assert_eq!(locks(&mut t, (false, true), false, false), tap(NUM));
+        assert_eq!(
+            locks(&mut t, (true, false), false, true),
+            [tap(CAPS), tap(NUM)].concat()
+        );
+    }
+
+    #[test]
+    fn with_symbols_caps_lock_acts_here_and_the_servers_stays_off() {
+        let mut us = with_server("us", "de");
+        assert!(locks(&mut us, (false, true), true, true).is_empty());
+        assert_eq!(key(&mut us, 30, true), [sym(u32::from('A'), true)]);
+        key(&mut us, 30, false);
+        // Letting everything go keeps the lock.
+        us.translate(InputCmd::ReleaseAll).unwrap();
+        assert_eq!(key(&mut us, 30, true), [sym(u32::from('A'), true)]);
+        key(&mut us, 30, false);
+        assert_eq!(locks(&mut us, (true, true), true, true), tap(CAPS));
+    }
+
+    #[test]
+    fn a_new_layout_keeps_the_clients_caps_lock() {
+        let mut t = with_server("us", "de");
+        locks(&mut t, (false, true), true, true);
+        t.translate(InputCmd::SetKeymap(layout("fr"))).unwrap();
+        assert_eq!(key(&mut t, 30, true), [sym(u32::from('Q'), true)]);
+        // The server's own layout: key codes, so the lock moves to the server.
+        key(&mut t, 30, false);
+        assert_eq!(
+            t.translate(InputCmd::SetKeymap(layout("de"))).unwrap(),
+            tap(CAPS)
+        );
     }
 }

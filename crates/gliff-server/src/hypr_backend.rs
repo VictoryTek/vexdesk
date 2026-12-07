@@ -35,6 +35,10 @@ fn creation_may_complete(error: &hypr_ipc::Error) -> bool {
 }
 
 impl Backend for HyprBackend {
+    fn name_scope(&self) -> String {
+        self.instance.signature.clone()
+    }
+
     fn list_outputs(&self) -> Result<Vec<OutputInfo>> {
         Ok(self
             .instance
