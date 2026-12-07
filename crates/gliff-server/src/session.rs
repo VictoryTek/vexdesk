@@ -1,8 +1,10 @@
 //! One client session: output setup, the capture/encode/send loop, and input.
 
+use std::future::Future;
 use std::ops::{ControlFlow, Deref, DerefMut};
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +16,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
-    OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_NO_CHROMA,
-    ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -72,15 +74,26 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-pub async fn run<R, W>(rd: R, wr: W, cfg: Config) -> Result<()>
+/// Serve one client until it leaves or `shutdown` resolves. On shutdown the
+/// client is told not to reconnect, and the session ends in order with `Ok`.
+pub async fn run<R, W, S>(rd: R, wr: W, cfg: Config, shutdown: S) -> Result<()>
 where
     R: AsyncRead + Unpin + 'static,
     W: AsyncWrite + Unpin + 'static,
+    S: Future<Output = ()>,
 {
+    let mut shutdown = std::pin::pin!(shutdown);
     let mut reader = Framed::new(rd);
     let mut writer = Framed::new(wr);
 
-    let (keymap, caps) = handshake(&mut reader, &mut writer).await?;
+    let (keymap, caps) = tokio::select! {
+        hello = handshake(&mut reader, &mut writer) => hello?,
+        () = &mut shutdown => {
+            tracing::info!("session ended by signal");
+            let _ = tokio::time::timeout(END_NOTICE_TIMEOUT, writer.write_msg(&ended_by_host())).await;
+            return Ok(());
+        }
+    };
     if !caps.codecs.contains(&Codec::H264) {
         writer
             .write_msg(&ServerMsg::error(
@@ -101,12 +114,22 @@ where
         anyhow::bail!("client advertises no chroma mode this server speaks");
     }
 
-    let backend = report_setup(&mut writer, crate::backend::discover(&cfg.target)).await?;
+    let backend = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        crate::backend::discover(&cfg.target),
+    )
+    .await?;
     let cfg = Config {
         capture: backend.forced_capture_mode().unwrap_or(cfg.capture),
         ..cfg
     };
-    let output = report_setup(&mut writer, setup_output(&backend, &cfg, &caps)).await?;
+    let output = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        setup_output(&backend, &cfg, &caps),
+    )
+    .await?;
     tracing::info!(output = %output.name, output.width, output.height, headless = output.is_headless(), "session output ready");
 
     let video = VideoTier::open(cfg.video, cfg.capture, &cfg.render_node);
@@ -147,7 +170,7 @@ where
         ctl,
         settings,
         encoder,
-    } = report_setup(&mut writer, started).await?;
+    } = report_setup(&mut writer, shutdown.as_mut(), started).await?;
     // Pipelined behind HelloAck, never waited on: the Pong seeds the
     // round-trip estimate, usually before the first frame ack arrives.
     writer.write_msg(&ServerMsg::Ping { t: now_ms() }).await?;
@@ -169,6 +192,7 @@ where
     let allow_shm = !matches!(video, VideoTier::Gpu(_));
     let capturer = report_setup(
         &mut writer,
+        shutdown.as_mut(),
         start_capture(
             &*backend,
             &output.name,
@@ -181,7 +205,12 @@ where
     )
     .await?;
 
-    let input = report_setup(&mut writer, start_input(&*backend, &output.name, &keymap)).await?;
+    let input = report_setup(
+        &mut writer,
+        shutdown.as_mut(),
+        start_input(&*backend, &output.name, &keymap),
+    )
+    .await?;
     input.send(output.logical_extent()).ok();
     if output.is_headless() {
         // Focus follows the pointer, so put it on the new screen right away:
@@ -268,6 +297,10 @@ where
             msg = msg_rx.recv() => match msg {
                 Some(Inbound::Msg(msg)) => session.on_client_msg(msg).await?,
                 Some(Inbound::Clipboard(msg, payload)) => {
+                    // A host copy already queued counts before a client offer that crossed it.
+                    while let Ok(ev) = clip_ev_rx.try_recv() {
+                        clipboard.on_compositor_event(ev);
+                    }
                     clipboard.on_peer_msg(msg, payload);
                     ControlFlow::Continue(())
                 }
@@ -276,6 +309,15 @@ where
                     ControlFlow::Break(())
                 }
             },
+            // A signal during setup waits here too, so it also ends in order.
+            () = &mut shutdown => {
+                tracing::info!("session ended by signal");
+                session.writer.send(ended_by_host(), Vec::new());
+                if !session.writer.drain(&mut write_reports, END_NOTICE_TIMEOUT).await {
+                    tracing::warn!("cannot tell the client that the host ended the session");
+                }
+                ControlFlow::Break(())
+            }
             out = clip_out_rx.recv() => {
                 if let Some((msg, payload)) = out {
                     session.writer.send(ServerMsg::from(msg), vec![payload.to_vec()]);
@@ -363,18 +405,37 @@ where
     }
 }
 
+fn ended_by_host() -> ServerMsg {
+    ServerMsg::error(ERROR_ENDED_BY_HOST, "The host ended the session")
+}
+
 /// Pass a setup step's result through, first telling the client why the
 /// session cannot start when the step failed; otherwise all the client sees
-/// is the connection closing.
-async fn report_setup<T, W>(writer: &mut Framed<W>, step: Result<T>) -> Result<T>
+/// is the connection closing. A signal that arrived during setup is the
+/// reason given, so the client does not reconnect.
+async fn report_setup<T, W, S>(
+    writer: &mut Framed<W>,
+    shutdown: Pin<&mut S>,
+    step: Result<T>,
+) -> Result<T>
 where
     W: AsyncWrite + Unpin,
+    S: Future<Output = ()>,
 {
     if let Err(e) = &step {
+        // Yielding lets the runtime take in a signal setup kept it from seeing.
+        let ended = tokio::select! {
+            biased;
+            () = shutdown => true,
+            () = tokio::task::yield_now() => false,
+        };
+        let notice = if ended {
+            ended_by_host()
+        } else {
+            ServerMsg::error(ERROR_SETUP, format!("{e:#}"))
+        };
         // The session ends either way, so a failed write changes nothing.
-        let _ = writer
-            .write_msg(&ServerMsg::error(ERROR_SETUP, format!("{e:#}")))
-            .await;
+        let _ = writer.write_msg(&notice).await;
     }
     step
 }
@@ -502,6 +563,9 @@ const REFINE_EVERY: Duration = Duration::from_millis(200);
 /// A static screen produces no damage and so no first frame; after this
 /// long the capture is torn down and retried once with full damage.
 const FIRST_FRAME_DEADLINE: Duration = Duration::from_millis(700);
+/// How long a session the host ends waits for the client to take the notice,
+/// so a dead link cannot hold the exit.
+const END_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The starting ladder level: 30 fps, full quality. It halves the first
 /// burst against level 0 while the controller measures available capacity.
 const START_LEVEL: usize = 1;
@@ -622,6 +686,10 @@ impl Session {
                 self.inject(InputCmd::SetKeymap(keymap))
             }
             ClientMsg::Keymap { .. } => {}
+            ClientMsg::Locks { caps, num } => {
+                tracing::debug!(caps, num, "client locks");
+                self.inject(InputCmd::SetLocks { caps, num })
+            }
             ClientMsg::Hello { .. } => anyhow::bail!("unexpected second Hello"),
         }
         Ok(ControlFlow::Continue(()))
@@ -1571,6 +1639,8 @@ struct SessionOutput {
     scale: f32,
     headless: Option<Arc<dyn Backend>>,
     awake: Option<KeepAwake>,
+    /// Keeps other sessions off a headless output's name until it is gone.
+    _claim: Option<std::fs::File>,
 }
 
 impl SessionOutput {
@@ -1672,9 +1742,18 @@ fn setup_output(
             scale: m.scale,
             headless: None,
             awake: None,
+            _claim: None,
         });
     }
-    let requested = format!("gliff-{}", std::process::id());
+    // Not in Hyprland's instance directory: a new file there makes it the newest,
+    // which is how a session with no signature picks its compositor.
+    let locks = hypr_ipc::runtime_dir()?.join("gliff");
+    std::fs::create_dir_all(&locks).context("create the headless name locks' directory")?;
+    let (requested, claim) = claim_output_name(&locks, &backend.name_scope(), || {
+        backend
+            .list_outputs()
+            .map(|mons| mons.into_iter().map(|m| m.name).collect())
+    })?;
     let (wait, timed_out) = match backend.create_virtual_output(&requested) {
         Ok(()) => (Duration::from_secs(1), None),
         Err(e) if e.may_complete => {
@@ -1692,6 +1771,7 @@ fn setup_output(
         scale: 1.0,
         headless: Some(backend.clone()),
         awake: None,
+        _claim: Some(claim),
     };
     wait_for_output(&output.name, wait, || {
         backend
@@ -1732,6 +1812,37 @@ fn setup_output(
         backend.keep_awake(&output.name),
     )?);
     Ok(output)
+}
+
+/// The lowest `gliff-N` no screen uses and no other session holds. A session
+/// started alone always gets the same name, so a monitor rule can name the
+/// output, and a desktop that remembers screens by name, such as Omarchy
+/// giving each one its own workspaces, sees the same screen come back rather
+/// than a new one each time. The lock on `<signature>-gliff-N.lock` holds the
+/// name until the session ends, even one that crashes, so a session whose
+/// request times out can only ever find its own output.
+fn claim_output_name(
+    dir: &Path,
+    signature: &str,
+    mut monitors: impl FnMut() -> Result<Vec<String>>,
+) -> Result<(String, std::fs::File)> {
+    for n in 1..=256 {
+        let name = format!("gliff-{n}");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{signature}-{name}.lock")))
+            .with_context(|| format!("claim headless output name {name}"))?;
+        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        // Under the lock, so an output its last holder left behind is listed.
+        if !monitors()?.contains(&name) {
+            return Ok((name, file));
+        }
+    }
+    anyhow::bail!("no free headless output name")
 }
 
 fn wait_for_output(
@@ -1887,6 +1998,24 @@ fn stream_limit(encoder: (u32, u32), caps: &ClientCaps) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_setup_failure_after_a_signal_reports_the_host_ending() {
+        for (signalled, code) in [(true, ERROR_ENDED_BY_HOST), (false, ERROR_SETUP)] {
+            let (socket, peer) = tokio::io::duplex(1024);
+            let shutdown = async move {
+                if !signalled {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut writer = Framed::new(socket);
+            let step: Result<()> = Err(anyhow::anyhow!("no output"));
+            let step = report_setup(&mut writer, std::pin::pin!(shutdown), step).await;
+            assert!(step.is_err());
+            let msg: ServerMsg = Framed::new(peer).read_msg().await.unwrap();
+            assert!(matches!(msg, ServerMsg::Error { code: c, .. } if c == code));
+        }
+    }
     #[test]
     fn slow_dpms_ipc_does_not_block_the_streaming_runtime() {
         let (started, ready) = std::sync::mpsc::channel();
@@ -1930,6 +2059,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn each_session_claims_the_lowest_name_no_one_holds() {
+        let dir = std::env::temp_dir().join(format!("gliff-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let none = || Ok(Vec::new());
+        let (first, held) = claim_output_name(&dir, "sig", || Ok(vec!["eDP-1".into()])).unwrap();
+        assert_eq!(first, "gliff-1");
+        // Held by a session whose output is not up yet.
+        let (second, _second) = claim_output_name(&dir, "sig", none).unwrap();
+        assert_eq!(second, "gliff-2");
+        // Left behind by a session that crashed: in use, though no one holds it.
+        drop(held);
+        let (third, _third) =
+            claim_output_name(&dir, "sig", || Ok(vec!["gliff-1".into()])).unwrap();
+        assert_eq!(third, "gliff-3");
+        // Free again once both its output and its session are gone.
+        assert_eq!(claim_output_name(&dir, "sig", none).unwrap().0, "gliff-1");
+        for n in 1..=3 {
+            std::fs::remove_file(dir.join(format!("sig-gliff-{n}.lock"))).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

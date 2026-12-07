@@ -78,6 +78,10 @@ pub trait ClipboardControl: Send {
 
 /// One way of capturing, driving and querying a desktop.
 pub trait Backend: Send + Sync {
+    /// Tells this desktop's virtual output names apart from another's. It
+    /// goes into a lock file's name.
+    fn name_scope(&self) -> String;
+
     fn list_outputs(&self) -> Result<Vec<OutputInfo>>;
 
     /// Create a private output called `name`. It is removed with

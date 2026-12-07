@@ -211,9 +211,10 @@ impl Input {
     }
 
     pub fn send(&self, cmd: InputCmd) -> Result<()> {
-        // A new viewer layout starts with the keypad as the server has it.
-        let num_lock = match cmd {
-            InputCmd::SetKeymap(_) => self.port.lock_state().ok().map(|(_, num)| num),
+        // A new viewer layout starts with the keypad as the server has it,
+        // and locks are toggled from where the server's are.
+        let locks = match cmd {
+            InputCmd::SetKeymap(_) | InputCmd::SetLocks { .. } => self.port.lock_state().ok(),
             _ => None,
         };
         let (generation, server, active) = self.server.snapshot();
@@ -221,8 +222,8 @@ impl Input {
             .state
             .lock()
             .map_err(|_| anyhow!("input state poisoned"))?;
-        if let Some(on) = num_lock {
-            state.set_num_lock(on);
+        if let Some((caps, num)) = locks {
+            state.set_server_locks(caps, num);
         }
         // Releases for keys held under the old mode go out even if the
         // command itself fails.

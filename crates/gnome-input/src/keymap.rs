@@ -198,7 +198,7 @@ impl ViewerKeys {
     ) -> Result<Self> {
         let keymap =
             compile(text).ok_or_else(|| anyhow!("cannot compile the viewer's keymap text"))?;
-        let state = Self::fresh_state(&keymap, num_lock);
+        let state = Self::fresh_state(&keymap, false, num_lock);
         let mode = Self::mode_for(&keymap, server, active);
         Ok(Self {
             text: text.to_owned(),
@@ -259,13 +259,38 @@ impl ViewerKeys {
         calls
     }
 
-    /// A state with nothing held and, if asked, Num Lock locked.
-    fn fresh_state(keymap: &xkb::Keymap, num_lock: bool) -> xkb::State {
+    /// Take the viewer's Caps Lock and Num Lock, keeping what is held.
+    pub fn set_locks(&mut self, caps: bool, num: bool) {
+        self.num_lock = num;
+        let locked = Self::lock_mask(&self.keymap, caps, num);
+        self.state.update_mask(
+            self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            self.state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            locked,
+            0,
+            0,
+            0,
+        );
+    }
+
+    /// Whether the viewer's Caps Lock is on, as its keys have left it.
+    pub fn caps_lock(&self) -> bool {
+        self.state
+            .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED)
+    }
+
+    fn lock_mask(keymap: &xkb::Keymap, caps: bool, num: bool) -> xkb::ModMask {
+        [(xkb::MOD_NAME_CAPS, caps), (xkb::MOD_NAME_NUM, num)]
+            .into_iter()
+            .map(|(name, on)| (keymap.mod_get_index(name), on))
+            .filter(|&(index, on)| on && index != xkb::MOD_INVALID)
+            .fold(0, |mask, (index, _)| mask | 1 << index)
+    }
+
+    /// A state with nothing held and the asked locks on.
+    fn fresh_state(keymap: &xkb::Keymap, caps: bool, num: bool) -> xkb::State {
         let mut state = xkb::State::new(keymap);
-        let num = keymap.mod_get_index(xkb::MOD_NAME_NUM);
-        if num_lock && num != xkb::MOD_INVALID {
-            state.update_mask(0, 0, 1 << num, 0, 0, 0);
-        }
+        state.update_mask(0, 0, Self::lock_mask(keymap, caps, num), 0, 0, 0);
         state
     }
 
@@ -422,7 +447,7 @@ impl ViewerKeys {
         self.shifts.clear();
         self.text_down = None;
         calls.extend(self.shift_call(false));
-        self.state = Self::fresh_state(&self.keymap, self.num_lock);
+        self.state = Self::fresh_state(&self.keymap, self.caps_lock(), self.num_lock);
         calls
     }
 }

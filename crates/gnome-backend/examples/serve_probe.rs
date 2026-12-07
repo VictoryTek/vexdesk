@@ -256,6 +256,7 @@ impl Client {
                 serial,
                 mime_types,
                 files,
+                ..
             } => {
                 self.seen.offers.push(mime_types.clone());
                 self.seen.offer_serial = *serial;
@@ -947,6 +948,7 @@ async fn run(
             serial: 1,
             mime_types: vec!["text/plain;charset=utf-8".into()],
             files: Vec::new(),
+            seen_server: None,
         };
         let _ = c.wr.write_msg(&offer).await;
         println!("offered a text selection; waiting {secs} s for the server's");
@@ -1487,6 +1489,7 @@ async fn rich_clipboard(c: &mut Client) -> bool {
         serial: 77,
         mime_types: vec![PNG.into(), TEXT.into()],
         files: entries,
+        seen_server: None,
     };
     let _ = c.wr.write_msg(&offer).await;
     let types = loop {

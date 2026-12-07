@@ -361,6 +361,7 @@ impl Bridge {
                 serial,
                 mime_types,
                 files,
+                ..
             }) => {
                 // The remote's selection now holds the clipboard, so ours is
                 // no longer on offer.
@@ -533,6 +534,7 @@ impl Bridge {
                     serial,
                     mime_types,
                     files: entries,
+                    seen_server: None,
                 })
                 .await;
         });
@@ -1395,6 +1397,7 @@ mod tests {
                     serial: 9,
                     mime_types: vec!["text/plain".into()],
                     files: vec![],
+                    seen_server: None,
                 },
                 Bytes::new(),
             );
@@ -1428,6 +1431,7 @@ mod tests {
                     serial: 4,
                     mime_types: vec![],
                     files: vec![file],
+                    seen_server: None,
                 },
                 Bytes::new(),
             );
@@ -1461,6 +1465,7 @@ mod tests {
                     serial: 3,
                     mime_types: vec!["image/png".into()],
                     files: vec![],
+                    seen_server: None,
                 },
                 Bytes::new(),
             );
@@ -1490,6 +1495,7 @@ mod tests {
                     serial,
                     mime_types,
                     files,
+                    ..
                 } => {
                     assert_eq!(serial, 1);
                     assert!(mime_types.iter().any(|m| m == TEXT_MIME));
@@ -1504,7 +1510,8 @@ mod tests {
                 ClipboardMsg::Offer {
                     serial: 2,
                     mime_types: vec![],
-                    files: vec![]
+                    files: vec![],
+                    seen_server: None,
                 }
             );
             assert_eq!(bridge.local_serial.get(), None);
@@ -1597,6 +1604,7 @@ mod tests {
                     serial: 5,
                     mime_types: vec!["text/plain;charset=utf-8".into()],
                     files: vec![],
+                    seen_server: None,
                 },
                 Bytes::new(),
             );
