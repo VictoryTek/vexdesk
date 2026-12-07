@@ -62,7 +62,7 @@ rustPlatform.buildRustPackage {
     # VexDesk's icon, under the name the viewer and its entry look up (gliff).
     install -Dm644 crates/vexdesk/assets/vexdesk.svg "$out/share/icons/hicolor/scalable/apps/gliff.svg"
     install -Dm644 pkgbuild/gliff.desktop "$out/share/applications/gliff.desktop"
-    # The entry is upstream's: it names Hyprland only and calls the app Gliff;
+    # The entry is upstream's: it is Omarchy-only and calls the app Remote Omarchy;
     # this fork serves GNOME too and is VexDesk. Ids stay gliff (app id, icon).
     substituteInPlace "$out/share/applications/gliff.desktop" \
       --replace-fail "Name=Remote Omarchy" "Name=VexDesk" \
