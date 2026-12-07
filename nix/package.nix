@@ -65,9 +65,9 @@ rustPlatform.buildRustPackage {
     # The entry is upstream's: it names Hyprland only and calls the app Gliff;
     # this fork serves GNOME too and is VexDesk. Ids stay gliff (app id, icon).
     substituteInPlace "$out/share/applications/gliff.desktop" \
-      --replace-fail "Name=Gliff" "Name=VexDesk" \
-      --replace-fail "a Hyprland session over SSH" "a Hyprland or GNOME session over SSH" \
-      --replace-fail "ssh;hyprland;" "ssh;hyprland;gnome;"
+      --replace-fail "Name=Remote Omarchy" "Name=VexDesk" \
+      --replace-fail "another Omarchy machine over SSH" "a Hyprland or GNOME session over SSH" \
+      --replace-fail "ssh;omarchy;hyprland;" "ssh;hyprland;gnome;"
     install -Dm644 docs/hardware-quirks.md "$out/share/doc/gliff/hardware-quirks.md"
   '';
 
