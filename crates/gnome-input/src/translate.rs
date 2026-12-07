@@ -144,9 +144,25 @@ impl Translator {
             self.server = text;
         }
         self.active = active;
-        match &mut self.viewer {
+        let was = self.key_mode();
+        let mut calls = match &mut self.viewer {
             Some(v) => v.set_server(self.server.as_deref(), self.active),
             None => Vec::new(),
+        };
+        if self.key_mode() != was {
+            self.read_caps();
+            // With key codes the server's followed the viewer's; with
+            // symbols it was off.
+            self.server_caps = was != Some(Mode::Keysyms) && self.caps_lock == Some(true);
+            calls.extend(self.sync_caps());
+        }
+        calls
+    }
+
+    /// The viewer's Caps Lock key may have toggled it since it last said.
+    fn read_caps(&mut self) {
+        if let (Some(caps), Some(v)) = (&mut self.caps_lock, &self.viewer) {
+            *caps = v.caps_lock();
         }
     }
 
@@ -250,6 +266,7 @@ impl Translator {
                 if self.viewer.as_ref().is_some_and(|v| v.text() == text) {
                     return Ok(Vec::new());
                 }
+                self.read_caps();
                 let mut next =
                     ViewerKeys::new(&text, self.num_lock, self.server.as_deref(), self.active)?;
                 if let Some(caps) = self.caps_lock {
@@ -1298,5 +1315,32 @@ mod tests {
             t.translate(InputCmd::SetKeymap(layout("de"))).unwrap(),
             tap(CAPS)
         );
+    }
+
+    /// Key codes, with Caps Lock then pressed on the viewer.
+    fn caps_pressed_with_codes() -> Translator {
+        let mut t = with_server("us", "us");
+        locks(&mut t, (false, true), false, true);
+        key(&mut t, KEY_CAPSLOCK, true);
+        key(&mut t, KEY_CAPSLOCK, false);
+        t
+    }
+
+    #[test]
+    fn a_new_viewer_layout_keeps_a_caps_lock_pressed_since() {
+        let mut t = caps_pressed_with_codes();
+        t.set_server_locks(true, true);
+        let calls = t.translate(InputCmd::SetKeymap(layout("fr"))).unwrap();
+        assert_eq!(calls, tap(CAPS));
+        assert_eq!(key(&mut t, 30, true), [sym(u32::from('Q'), true)]);
+    }
+
+    #[test]
+    fn a_server_layout_switch_moves_caps_lock_with_the_way_keys_go() {
+        let mut t = caps_pressed_with_codes();
+        assert_eq!(t.set_server_keymap(9, Some(layout("de"))), tap(CAPS));
+        assert_eq!(key(&mut t, 30, true), [sym(u32::from('A'), true)]);
+        key(&mut t, 30, false);
+        assert_eq!(t.set_server_keymap(10, Some(layout("us"))), tap(CAPS));
     }
 }

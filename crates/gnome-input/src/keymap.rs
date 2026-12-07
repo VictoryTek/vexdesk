@@ -91,7 +91,6 @@ pub struct ViewerKeys {
     /// Num Lock starts on, as the server's keyboard has it, so the keypad
     /// types digits until the viewer says otherwise.
     num_lock: bool,
-    caps_lock: bool,
     mode: Mode,
     held: BTreeMap<u32, Sent>,
     /// The Shift keys held on the viewer.
@@ -206,7 +205,6 @@ impl ViewerKeys {
             keymap,
             state,
             num_lock,
-            caps_lock: false,
             mode,
             held: BTreeMap::new(),
             shifts: BTreeSet::new(),
@@ -263,7 +261,7 @@ impl ViewerKeys {
 
     /// Take the viewer's Caps Lock and Num Lock, keeping what is held.
     pub fn set_locks(&mut self, caps: bool, num: bool) {
-        (self.caps_lock, self.num_lock) = (caps, num);
+        self.num_lock = num;
         let locked = Self::lock_mask(&self.keymap, caps, num);
         self.state.update_mask(
             self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
@@ -273,6 +271,12 @@ impl ViewerKeys {
             0,
             0,
         );
+    }
+
+    /// Whether the viewer's Caps Lock is on, as its keys have left it.
+    pub fn caps_lock(&self) -> bool {
+        self.state
+            .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED)
     }
 
     fn lock_mask(keymap: &xkb::Keymap, caps: bool, num: bool) -> xkb::ModMask {
@@ -443,7 +447,7 @@ impl ViewerKeys {
         self.shifts.clear();
         self.text_down = None;
         calls.extend(self.shift_call(false));
-        self.state = Self::fresh_state(&self.keymap, self.caps_lock, self.num_lock);
+        self.state = Self::fresh_state(&self.keymap, self.caps_lock(), self.num_lock);
         calls
     }
 }
