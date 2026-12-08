@@ -342,6 +342,7 @@ impl Bridge {
         if shown {
             self.resync();
         } else {
+            // Not a copy, so all that has arrived counts as seen.
             let seen = self.remote.borrow().as_ref().map_or(0, |o| o.serial);
             self.offer_local(false, false, Vec::new(), seen);
         }
@@ -1509,8 +1510,8 @@ mod tests {
         });
     }
 
-    /// The host drops an offer made before its own latest reached us, so it
-    /// is told what each copy was made after, not what has arrived since.
+    /// The Machine drops an offer made before its own latest reached us, so
+    /// it is told what each copy was made after, not what has arrived since.
     #[test]
     fn a_copy_is_offered_with_the_remote_serial_it_was_made_after() {
         let rt = rt();
