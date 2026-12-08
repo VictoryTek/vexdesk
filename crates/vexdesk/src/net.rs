@@ -1303,6 +1303,43 @@ mod tests {
         });
     }
 
+    /// As the Linux Viewer: a background Machine's copy stays off the local
+    /// clipboard, but its serial counts as seen.
+    #[test]
+    fn a_background_machines_copy_stays_off_the_windows_clipboard() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            window.set_shown(false);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            let offer = |serial| ServerMsg::ClipboardOffer {
+                serial,
+                mime_types: vec!["text/plain".into()],
+                files: vec![],
+                seen_server: None,
+            };
+            server.send(offer(1)).await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Seen { serial: 1 }
+            ));
+
+            // Shown, the Machine's next copy takes the clipboard.
+            window.set_shown(true);
+            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
+            server.send(offer(2)).await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 2, .. }
+            ));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
     #[test]
     fn connecting_offers_no_clipboard_and_takes_the_machines() {
         run_local(async {

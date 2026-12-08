@@ -102,8 +102,8 @@ pub enum FromWin {
         text: bool,
         image: bool,
         files: Vec<PathBuf>,
-        /// The serial of the last remote offer the thread had taken when it
-        /// saw this change, or 0 before any. Only the thread knows which of
+        /// The serial of the last remote offer the thread had heard of when
+        /// it saw this change, or 0 before any. Only the thread knows which of
         /// the two came first.
         seen_server: u32,
     },
@@ -139,6 +139,9 @@ pub enum ToWin {
         /// then tells the reader it was cancelled, not broken.
         cancelled: Arc<AtomicBool>,
     },
+    /// The remote's selection changed while its tab was not shown: the
+    /// Windows clipboard is left alone, but later copies were made after it.
+    Seen { serial: u32 },
     /// Read the text (as UTF-8) or the picture (as PNG) now on the Windows
     /// clipboard, for the remote's request.
     Read {
@@ -262,8 +265,8 @@ pub struct Bridge {
     last_serial: Cell<u32>,
     /// The remote's current offer, if it has one.
     remote: RefCell<Option<RemoteOffer>>,
-    /// The Machine is on screen. Only then is the local clipboard offered,
-    /// as the Linux Viewer does.
+    /// The Machine is on screen. Only then is the local clipboard offered
+    /// to it, and its copies put on the local one, as the Linux Viewer does.
     shown: Cell<bool>,
     /// Pastes in progress, reported to the Machine's tab.
     jobs: Jobs,
@@ -394,11 +397,17 @@ impl Bridge {
                     files_job: None,
                     refusing: refusing.clone(),
                 }));
-                self.win.send(ToWin::Remote {
-                    serial,
-                    kinds,
-                    files,
-                    cancelled: refusing,
+                // Only the shown Machine may take over the local clipboard,
+                // as the Linux Viewer does.
+                self.win.send(if self.shown.get() {
+                    ToWin::Remote {
+                        serial,
+                        kinds,
+                        files,
+                        cancelled: refusing,
+                    }
+                } else {
+                    ToWin::Seen { serial }
                 });
             }
             Some(Event::Request { id, serial, item }) => self.on_request(id, serial, item),
@@ -878,7 +887,8 @@ mod win {
         /// The serial of the remote offer now on the clipboard, and what of
         /// it is there.
         remote: Option<(u32, Kinds)>,
-        /// The serial of the last remote offer taken, even an empty one.
+        /// The serial of the last remote offer heard of, even an empty one
+        /// or one from while the tab was not shown.
         seen_server: u32,
         /// Password managers mark what they copy with this format.
         exclude: u32,
@@ -1091,6 +1101,11 @@ mod win {
                         }
                     }
                 }
+                ToWin::Seen { serial } => STATE.with(|s| {
+                    if let Some(s) = s.borrow_mut().as_mut() {
+                        s.seen_server = serial;
+                    }
+                }),
                 ToWin::Read { image, reply } => {
                     let read = if image {
                         read_offered(hwnd, CF_DIB).and_then(|dib| dib_to_png(&dib))
