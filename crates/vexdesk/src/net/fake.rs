@@ -13,7 +13,7 @@ use gliff_proto::{
     features, ChromaMode, ClientMsg, Codec, OutputInfo, ServerMsg, SessionInfo, PROTOCOL_VERSION,
 };
 use gliff_transport::Framed;
-use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::DuplexStream;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -28,8 +28,8 @@ const PIPE: usize = 4 << 20;
 
 /// The server's end of the stream pair.
 pub struct FakeServer {
-    reader: Framed<ReadHalf<DuplexStream>>,
-    writer: Framed<WriteHalf<DuplexStream>>,
+    reader: Framed<DuplexStream>,
+    writer: Framed<DuplexStream>,
 }
 
 impl FakeServer {
@@ -86,6 +86,12 @@ impl FakeServer {
 
     /// Drop the stream, as a dead link or an exiting server does.
     pub fn drop_stream(self) {}
+
+    /// Stop reading, so the session's next write fails while what the server
+    /// sends still arrives.
+    pub fn stop_reading(&mut self) {
+        self.reader = Framed::new(tokio::io::duplex(1).0);
+    }
 }
 
 /// The `HelloAck` of a server showing its `DP-1`, or a **Private screen**
@@ -239,9 +245,9 @@ impl FakeWindow {
 /// keyboard layout `klid` and the session's tab shown. Call it inside a `LocalSet`: the session's
 /// clipboard engine spawns local tasks.
 pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
-    let (client, server) = tokio::io::duplex(PIPE);
-    let (client_rd, client_wr) = tokio::io::split(client);
-    let (server_rd, server_wr) = tokio::io::split(server);
+    // A pipe each way, so one can break while the other still works.
+    let (client_rd, server_wr) = tokio::io::duplex(PIPE);
+    let (client_wr, server_rd) = tokio::io::duplex(PIPE);
 
     let (events_tx, events) = unbounded_channel();
     let (ui, slot, notified, _cursor) = Ui::recording(events_tx);

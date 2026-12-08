@@ -13,7 +13,7 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, Codec,
-    ServerMsg, VideoPipeline, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
+    ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::{BgraFrame, Decoder};
 use gliff_transport::clipboard::progress::Progress;
@@ -41,6 +41,9 @@ const IDLE_DRAIN: Duration = Duration::from_millis(150);
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// How long the last messages (Bye) get to leave before the worker ends.
 const FLUSH_WAIT: Duration = Duration::from_secs(1);
+/// How long a failed write waits for a notice the server sent before it
+/// closed, as in the Linux Viewer.
+const LAST_NOTICE_WAIT: Duration = Duration::from_millis(200);
 
 /// The geometry a picture was encoded under, which the window needs to map
 /// the pointer. It travels with the picture so the two never disagree.
@@ -126,6 +129,9 @@ pub enum UiEvent {
     /// The worker ended on a server it cannot work with, with why: trying
     /// again cannot help.
     Incompatible(String),
+    /// The worker ended because the host ended the Session, with the
+    /// server's words: it is not tried again by itself.
+    EndedByHost(String),
 }
 
 /// The two ends cannot work together (another protocol version, or a
@@ -140,6 +146,35 @@ impl std::fmt::Display for Incompatible {
 }
 
 impl std::error::Error for Incompatible {}
+
+/// The host ended the Session on purpose, so it must not come back by itself.
+#[derive(Debug)]
+struct EndedByHost(String);
+
+impl std::fmt::Display for EndedByHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EndedByHost {}
+
+/// The error for a server `Error` after which the Session is not tried again,
+/// or `None` for one that is.
+fn final_error(code: u16, message: &str) -> Option<anyhow::Error> {
+    if is_incompatible(code) {
+        Some(Incompatible(message.to_owned()).into())
+    } else if code == ERROR_ENDED_BY_HOST {
+        Some(EndedByHost(message.to_owned()).into())
+    } else {
+        None
+    }
+}
+
+/// The error a server `Error` ends a connected Session with.
+fn server_error(code: u16, message: &str) -> anyhow::Error {
+    final_error(code, message).unwrap_or_else(|| anyhow::anyhow!("server error {code}: {message}"))
+}
 
 /// Where the worker's events go: the window's event loop, or a test's channel.
 #[derive(Clone)]
@@ -276,18 +311,25 @@ pub fn spawn(
                 let _child = ssh.child;
                 match session(ssh.stdout, ssh.stdin, &ui, input, clip, layout).await {
                     Ok(()) => Ok(()),
-                    Err(e) if e.is::<Incompatible>() => Err(e),
+                    Err(e) if e.is::<Incompatible>() || e.is::<EndedByHost>() => Err(e),
                     // ssh's own words say why, when the connection is all
                     // the session saw end.
                     Err(e) => Err(anyhow::anyhow!(ssh.stderr.explain(format!("{e:#}")).await)),
                 }
             }));
-            ui.send(match result.map_err(|e| e.downcast::<Incompatible>()) {
-                Ok(()) => UiEvent::Closed(None),
-                Err(Ok(Incompatible(message))) => UiEvent::Incompatible(message),
-                Err(Err(e)) => UiEvent::Closed(Some(format!("{e:#}"))),
-            });
+            ui.send(result.map_or_else(closed_by, |()| UiEvent::Closed(None)));
         })
+}
+
+/// The event for a worker that ended on `e`.
+fn closed_by(e: anyhow::Error) -> UiEvent {
+    e.downcast::<Incompatible>()
+        .map(|Incompatible(message)| UiEvent::Incompatible(message))
+        .or_else(|e| {
+            e.downcast::<EndedByHost>()
+                .map(|EndedByHost(message)| UiEvent::EndedByHost(message))
+        })
+        .unwrap_or_else(|e| UiEvent::Closed(Some(format!("{e:#}"))))
 }
 
 struct Config {
@@ -420,10 +462,10 @@ where
                         fps_cap,
                     ));
                 }
-                ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
-                    return Err(Incompatible(message).into())
+                ServerMsg::Error { code, message, .. } => {
+                    return Err(final_error(code, &message)
+                        .unwrap_or_else(|| anyhow::anyhow!("server: {message}")))
                 }
-                ServerMsg::Error { message, .. } => bail!("server: {message}"),
                 other => bail!("unexpected message before StreamConfig: {other:?}"),
             }
         }
@@ -531,8 +573,22 @@ where
                 return Ok(());
             }
             written = &mut writes => {
-                written.context("writer task")?.context("write to server")?;
-                return Ok(());
+                let Err(e) = written.context("writer task")?.context("write to server") else {
+                    return Ok(());
+                };
+                // A server that ended the session may close before its notice
+                // is read here, so read what it left before calling it a drop.
+                let notice = async {
+                    loop {
+                        if let ServerMsg::Error { code, message, .. } = reader.read_msg().await? {
+                            return Ok::<_, gliff_transport::Error>(server_error(code, &message));
+                        }
+                    }
+                };
+                return Err(match tokio::time::timeout(LAST_NOTICE_WAIT, notice).await {
+                    Ok(Ok(notice)) => notice,
+                    _ => e,
+                });
             }
             event = clip.events.recv(), if clip_open => {
                 match event {
@@ -686,10 +742,7 @@ where
                 let _ = out_tx.send((ClientMsg::Pong { t }, Bytes::new()));
             }
             ServerMsg::Error { code, message, .. } => {
-                if is_incompatible(code) {
-                    return Err(Incompatible(message).into());
-                }
-                bail!("server error {code}: {message}");
+                return Err(server_error(code, &message));
             }
             ServerMsg::CursorShape {
                 width,
@@ -1052,6 +1105,58 @@ mod tests {
                 .await;
             let e = fake::ended(task).await.expect_err("the session must fail");
             assert!(!e.is::<Incompatible>(), "{e:#}");
+        });
+    }
+
+    /// The error a session ended with, which must say the host ended it.
+    async fn ended_by_host(task: tokio::task::JoinHandle<Result<()>>) {
+        let e = fake::ended(task).await.expect_err("the session must fail");
+        assert!(e.is::<EndedByHost>(), "not ended by the host: {e:#}");
+    }
+
+    #[test]
+    fn a_session_the_host_ends_during_setup_ends_as_ended_by_host() {
+        run_local(async {
+            let (mut server, _window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_ENDED_BY_HOST, "ended"))
+                .await;
+            ended_by_host(task).await;
+        });
+    }
+
+    #[test]
+    fn a_session_the_host_ends_after_connect_ends_as_ended_by_host() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_ENDED_BY_HOST, "ended"))
+                .await;
+            ended_by_host(task).await;
+        });
+    }
+
+    #[test]
+    fn a_notice_behind_a_failed_write_still_ends_as_ended_by_host() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            server.stop_reading();
+            window.input(ClientMsg::Key {
+                keycode: 30,
+                pressed: true,
+            });
+            tokio::time::sleep(LAST_NOTICE_WAIT / 4).await;
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_ENDED_BY_HOST, "ended"))
+                .await;
+            ended_by_host(task).await;
         });
     }
 
