@@ -4,9 +4,10 @@
 #   scripts/sync-report.sh check-branch BRANCH
 #   scripts/sync-report.sh report
 #
-# check-branch: exit 1 when BRANCH has no pull request in any state (it was
-# pushed and opening the pull request failed), and write failure=no-pr to
-# $GITHUB_OUTPUT.
+# check-branch: exit 1 when no pull request, in any state, has the commit
+# origin/BRANCH is at (it was pushed and opening the pull request failed), and
+# write failure=no-pr to $GITHUB_OUTPUT. Run it in a checkout that has
+# origin/BRANCH.
 #
 # report: after a failed run, open an issue labelled `sync-failure`, or comment
 # on the open one; after a good run, close it. Reads from the environment:
@@ -29,14 +30,13 @@ fi
 
 BRANCH="${BRANCH:-}"
 
-pr_count() { # BRANCH STATE
-    gh pr list --head "$1" --state "$2" --json number --jq length
-}
-
 check_branch() {
-    local count
-    count=$(pr_count "$1" all)
-    [ "$count" = 0 ] || return 0
+    local tip heads
+    # By commit: an earlier sync of the same upstream commit used this branch
+    # name too, and its pull request says nothing about this branch.
+    tip=$(git rev-parse --verify "refs/remotes/origin/$1")
+    heads=$(gh pr list --head "$1" --state all --json headRefOid --jq '.[].headRefOid')
+    ! grep -qxF "$tip" <<< "$heads" || return 0
     [ -z "${GITHUB_OUTPUT:-}" ] || echo "failure=no-pr" >> "$GITHUB_OUTPUT"
     echo "::error::$1 is pushed but has no pull request."
     exit 1
@@ -125,7 +125,7 @@ report() {
     # went wrong with it may still be wrong.
     if [ "${SYNC_RESULT:-}" = already-made ]; then
         local open
-        open=$(pr_count "$BRANCH" open)
+        open=$(gh pr list --head "$BRANCH" --state open --json number --jq length)
         [ "$open" = 0 ] || return 0
     fi
 

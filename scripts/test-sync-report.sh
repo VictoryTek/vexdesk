@@ -4,8 +4,9 @@
 # .github/workflows/fork-scripts.yml.
 #
 # The fake gh logs each call, and the text of any --body-file, to $LOG, and
-# answers from: ISSUE (the open sync-failure issue), PRS (how many pull
-# requests the branch has), OPEN_PRS (how many of them are open).
+# answers from: ISSUE (the open sync-failure issue), PR_HEADS (the head
+# commits of the branch name's pull requests, in any state), OPEN_PRS (how many
+# are open).
 # The backticks in the single-quoted texts are literal (markdown).
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -26,7 +27,7 @@ for a in "$@"; do
 done
 case "$1 $2" in
     "issue list") echo "${ISSUE:-}" ;;
-    "pr list") case "$*" in *"--state open"*) echo "${OPEN_PRS:-0}" ;; *) echo "${PRS:-0}" ;; esac ;;
+    "pr list") case "$*" in *"--state open"*) echo "${OPEN_PRS:-0}" ;; *) printf '%s' "${PR_HEADS:-}" ;; esac ;;
     "pr view") echo "https://github.com/me/fork/pull/9" ;;
 esac
 FAKE
@@ -148,20 +149,36 @@ for repo in "" omacom/gliff; do
     not_logged "gh "
 done
 
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+
+# check-branch reads the branch's commit from origin, as the workflow's checkout
+# has it.
+git init -q -b main "$tmp/checkout"
+git -C "$tmp/checkout" commit -q --allow-empty -m "an earlier sync"
+old=$(git -C "$tmp/checkout" rev-parse HEAD)
+git -C "$tmp/checkout" commit -q --allow-empty -m "this sync"
+new=$(git -C "$tmp/checkout" rev-parse HEAD)
+git -C "$tmp/checkout" update-ref refs/remotes/origin/sync/upstream-abc "$new"
+cd "$tmp/checkout"
+
 name="a branch with no pull request fails the run"
 run -- check-branch sync/upstream-abc
 exits 1
 logged "gh pr list --head sync/upstream-abc --state all"
 grep -qx "failure=no-pr" "$tmp/output" || fail "no failure=no-pr output"
 
-name="a branch with a pull request passes"
-run PRS=1 -- check-branch sync/upstream-abc
+name="an old pull request of the same branch name does not count"
+run PR_HEADS="$old"$'\n' -- check-branch sync/upstream-abc
+exits 1
+grep -qx "failure=no-pr" "$tmp/output" || fail "no failure=no-pr output"
+
+name="a branch with a pull request for its commit passes"
+run PR_HEADS="$old"$'\n'"$new"$'\n' -- check-branch sync/upstream-abc
 exits 0
 
 name="sync-upstream.sh names the branch it already made"
 (
-    export GIT_CONFIG_GLOBAL=/dev/null
-    export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
     git init -q -b main "$tmp/upstream"
     git -C "$tmp/upstream" commit -q --allow-empty -m one
     git clone -q "$tmp/upstream" "$tmp/fork"
