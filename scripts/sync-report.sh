@@ -38,7 +38,7 @@ check_branch() {
     heads=$(gh pr list --head "$1" --state all --json headRefOid --jq '.[].headRefOid')
     ! grep -qxF "$tip" <<< "$heads" || return 0
     [ -z "${GITHUB_OUTPUT:-}" ] || echo "failure=no-pr" >> "$GITHUB_OUTPUT"
-    echo "::error::$1 is pushed but has no pull request."
+    echo "::error::$1 is pushed but no pull request has its current commit."
     exit 1
 }
 
