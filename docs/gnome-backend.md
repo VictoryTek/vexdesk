@@ -353,3 +353,9 @@ hand with `git merge upstream/main`. When upstream changes a file under
 `.github/workflows`, the workflow's own token cannot push it: add a
 `SYNC_TOKEN` repository secret (a token with the `workflow` scope) or merge by
 hand.
+
+A failed run opens an issue in this fork, labelled `sync-failure` and
+`needs-triage`, saying what failed and how to fix it; further failures comment
+on it. A branch that was pushed without a pull request counts as a failure.
+The next good run closes the issue. A run that finds the branch already made
+leaves it open while that pull request is open, since it tests nothing.
