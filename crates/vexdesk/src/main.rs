@@ -1377,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_is_dressed_again_when_it_comes_back_to_the_window() {
+    fn the_look_is_set_again_on_reentry_and_edge_crossings() {
         // Back from outside, onto the tab bar or the picture.
         assert!(needs_new_look(None, false));
         assert!(needs_new_look(None, true));
