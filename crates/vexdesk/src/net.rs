@@ -780,6 +780,9 @@ where
                         }
                         _ => Bytes::new(),
                     };
+                    // A tab switch still waiting its turn above counts
+                    // first, so a Machine just left takes nothing.
+                    bridge.set_shown(*clip.shown.borrow());
                     bridge.on_peer(clip_msg, payload);
                 }
             }
@@ -1297,6 +1300,78 @@ mod tests {
             // Shown no more, the offer is withdrawn.
             window.set_shown(false);
             assert!(!offers_text(&server.recv().await));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    /// As the Linux Viewer: a background Machine's copy stays off the local
+    /// clipboard, but its serial counts as seen.
+    #[test]
+    fn a_background_machines_copy_stays_off_the_windows_clipboard() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            window.set_shown(false);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            let offer = |serial| ServerMsg::ClipboardOffer {
+                serial,
+                mime_types: vec!["text/plain".into()],
+                files: vec![],
+                seen_server: None,
+            };
+            server.send(offer(1)).await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Seen { serial: 1 }
+            ));
+
+            // Shown, the Machine's next copy takes the clipboard.
+            window.set_shown(true);
+            assert!(matches!(window.clipboard_request().await, ToWin::Resync));
+            server.send(offer(2)).await;
+            assert!(matches!(
+                window.clipboard_request().await,
+                ToWin::Remote { serial: 2, .. }
+            ));
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    /// The tab is left just as the Machine's copy arrives. Which of the two
+    /// the session takes first is random, so this runs many times.
+    #[test]
+    fn a_copy_arriving_as_the_tab_is_left_stays_off_the_windows_clipboard() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            for serial in 1..=32 {
+                window.set_shown(false);
+                server
+                    .send(ServerMsg::ClipboardOffer {
+                        serial,
+                        mime_types: vec!["text/plain".into()],
+                        files: vec![],
+                        seen_server: None,
+                    })
+                    .await;
+                assert!(matches!(
+                    window.clipboard_request().await,
+                    ToWin::Seen { serial: got } if got == serial
+                ));
+                // The withdrawal for the tab that was left.
+                assert!(!offers_text(&server.recv().await));
+                window.set_shown(true);
+                assert!(matches!(window.clipboard_request().await, ToWin::Resync));
+            }
 
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");
