@@ -1,7 +1,9 @@
 //! Physical key and button numbers on the wire. The server takes Linux
 //! evdev codes (`KEY_*`, `BTN_*`), so the layout the user types on is the
 //! keymap's business and a key is named by where it sits on the keyboard.
+//! Also reads Windows' lock keys, which the server is told of.
 
+use gliff_proto::ClientMsg;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
@@ -144,6 +146,26 @@ pub fn evdev_button(button: MouseButton) -> Option<u32> {
         MouseButton::Forward => Some(0x114), // BTN_EXTRA
         MouseButton::Other(_) => None,
     }
+}
+
+/// Windows' Caps Lock and Num Lock, for the Session the keyboard starts
+/// going to. Not sent on every change: the lock key itself is forwarded and
+/// toggles both ends.
+#[cfg(windows)]
+pub fn locks() -> Option<ClientMsg> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NUMLOCK};
+    // SAFETY: takes a virtual-key code and reads this thread's key state.
+    let on = |key: u16| unsafe { GetKeyState(i32::from(key)) } & 1 != 0;
+    Some(ClientMsg::Locks {
+        caps: on(VK_CAPITAL),
+        num: on(VK_NUMLOCK),
+    })
+}
+
+/// Off Windows there are no Windows locks to read.
+#[cfg(not(windows))]
+pub fn locks() -> Option<ClientMsg> {
+    None
 }
 
 #[cfg(test)]
