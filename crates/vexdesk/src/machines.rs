@@ -366,6 +366,12 @@ impl Machines {
         );
     }
 
+    /// `machine` is the shown tab and no longer tried: the window must not
+    /// stay fullscreen on its dead Session.
+    pub fn gave_up_on_shown(&self, machine: &str) -> bool {
+        self.shown() == Some(machine) && matches!(self.status(machine), Some(Status::Failed(_)))
+    }
+
     /// Stop trying `machine`'s running Session; its tab shows `message`.
     fn give_up(&mut self, machine: &str, message: String) {
         let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
@@ -683,6 +689,29 @@ mod tests {
         m.stop("ana@box");
         m.ended_by_host("ana@box");
         assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
+    }
+
+    #[test]
+    fn only_a_shown_session_given_up_on_counts() {
+        let mut m = Machines::load(None);
+        let now = Instant::now();
+        m.connect("ana@box");
+        // A drop that is still retried is not given up on.
+        for _ in 1..=RETRY_LIMIT {
+            m.dropped("ana@box", "gone".into(), now);
+            assert!(!m.gave_up_on_shown("ana@box"));
+        }
+        m.dropped("ana@box", "gone".into(), now);
+        assert!(m.gave_up_on_shown("ana@box"));
+        // Nor is one behind another tab.
+        m.connect("bo@box");
+        m.incompatible("bo@box", "too old".into());
+        assert!(m.gave_up_on_shown("bo@box"));
+        assert!(!m.gave_up_on_shown("ana@box"));
+        // Nor one the user stopped.
+        m.connect("bo@box");
+        m.stop("bo@box");
+        assert!(!m.gave_up_on_shown("bo@box"));
     }
 
     #[test]
