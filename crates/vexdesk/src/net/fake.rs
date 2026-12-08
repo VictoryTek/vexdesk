@@ -208,6 +208,7 @@ impl FakeWindow {
             text,
             image: false,
             files: vec![],
+            seen_server: 0,
         });
     }
 
