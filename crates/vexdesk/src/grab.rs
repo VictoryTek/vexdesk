@@ -50,8 +50,8 @@ pub fn evdev_from_scancode(scancode: u32, extended: bool) -> Option<u32> {
         });
     }
     match scancode {
-        // Pause, where evdev's 0x45 is Num Lock, which Windows marks
-        // extended.
+        // Unextended 0x45 is Pause, though evdev's 0x45 is Num Lock, which
+        // Windows marks extended.
         0x45 => Some(119),
         0x01..=0x53 | 0x56..=0x58 => Some(scancode),
         0x73 => Some(89),  // ABNT / Ro
@@ -406,7 +406,8 @@ mod tests {
                 pressed: true
             }
         );
-        // Windows keeps Num Lock, so its lock state follows the remote's.
+        // Num Lock goes to Windows, and the window sends it on, so the two
+        // lock states stay in step.
         assert_eq!(f.on_key(0x45, true, true, false), Action::Pass);
     }
 
