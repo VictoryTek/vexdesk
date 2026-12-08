@@ -139,7 +139,7 @@ pub enum ToWin {
         /// then tells the reader it was cancelled, not broken.
         cancelled: Arc<AtomicBool>,
     },
-    /// The remote's selection changed while its tab was not shown: the
+    /// The Machine's selection changed while its tab was not shown: the
     /// Windows clipboard is left alone, but later copies were made after it.
     Seen { serial: u32 },
     /// Read the text (as UTF-8) or the picture (as PNG) now on the Windows
