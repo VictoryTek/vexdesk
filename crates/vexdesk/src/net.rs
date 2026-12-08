@@ -1391,6 +1391,7 @@ mod tests {
                 text: false,
                 image: false,
                 files: vec![dir.join("a.txt")],
+                seen_server: 0,
             });
             let ClientMsg::ClipboardOffer {
                 serial,
@@ -1422,6 +1423,7 @@ mod tests {
                 text: false,
                 image: true,
                 files: vec![],
+                seen_server: 0,
             });
             let ClientMsg::ClipboardOffer {
                 serial,

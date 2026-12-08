@@ -102,6 +102,10 @@ pub enum FromWin {
         text: bool,
         image: bool,
         files: Vec<PathBuf>,
+        /// The serial of the last remote offer the thread had taken when it
+        /// saw this change, or 0 before any. Only the thread knows which of
+        /// the two came first.
+        seen_server: u32,
     },
     /// An application pastes the remote's text or picture: fetch it and
     /// answer.
@@ -338,7 +342,9 @@ impl Bridge {
         if shown {
             self.resync();
         } else {
-            self.offer_local(false, false, Vec::new());
+            // Not a copy, so all that has arrived counts as seen.
+            let seen = self.remote.borrow().as_ref().map_or(0, |o| o.serial);
+            self.offer_local(false, false, Vec::new(), seen);
         }
     }
 
@@ -478,10 +484,16 @@ impl Bridge {
     /// Offer what the local clipboard holds, or withdraw the offer,
     /// replacing the last one. Copied files are listed off this thread
     /// first, as a big folder takes a while.
-    fn offer_local(self: &Rc<Self>, text: bool, image: bool, files: Vec<PathBuf>) {
+    fn offer_local(
+        self: &Rc<Self>,
+        text: bool,
+        image: bool,
+        files: Vec<PathBuf>,
+        seen_server: u32,
+    ) {
         self.revoke_local();
         if files.is_empty() {
-            self.publish(text, image, LocalFiles::default());
+            self.publish(text, image, LocalFiles::default(), seen_server);
             return;
         }
         let generation = self.generation.get();
@@ -499,13 +511,13 @@ impl Bridge {
                 }
             };
             if this.generation.get() == generation {
-                this.publish(text, image, listed);
+                this.publish(text, image, listed, seen_server);
             }
         });
     }
 
     /// Send the offer; an empty one withdraws the previous one.
-    fn publish(&self, text: bool, image: bool, files: LocalFiles) {
+    fn publish(&self, text: bool, image: bool, files: LocalFiles, seen_server: u32) {
         let serial = self.last_serial.get().wrapping_add(1);
         self.last_serial.set(serial);
         let kinds = Kinds {
@@ -534,7 +546,7 @@ impl Bridge {
                     serial,
                     mime_types,
                     files: entries,
-                    seen_server: None,
+                    seen_server: Some(seen_server),
                 })
                 .await;
         });
@@ -542,9 +554,12 @@ impl Bridge {
 
     pub fn on_win(self: &Rc<Self>, event: FromWin) {
         match event {
-            FromWin::Local { text, image, files } if self.shown.get() => {
-                self.offer_local(text, image, files)
-            }
+            FromWin::Local {
+                text,
+                image,
+                files,
+                seen_server,
+            } if self.shown.get() => self.offer_local(text, image, files, seen_server),
             FromWin::Local { .. } => self.revoke_local(),
             FromWin::Paste {
                 serial,
@@ -863,6 +878,8 @@ mod win {
         /// The serial of the remote offer now on the clipboard, and what of
         /// it is there.
         remote: Option<(u32, Kinds)>,
+        /// The serial of the last remote offer taken, even an empty one.
+        seen_server: u32,
         /// Password managers mark what they copy with this format.
         exclude: u32,
         /// The clipboard sequence number of the text or picture last
@@ -973,6 +990,7 @@ mod win {
                     rx,
                     events,
                     remote: None,
+                    seen_server: 0,
                     exclude,
                     offered_seq: 0,
                     ole,
@@ -1050,6 +1068,7 @@ mod win {
                         let mut s = s.borrow_mut();
                         let s = s.as_mut()?;
                         s.remote = kinds.any().then_some((serial, kinds));
+                        s.seen_server = serial;
                         s.ole.then(|| s.events.clone())
                     });
                     // Files make OLE the clipboard's owner, with the text
@@ -1133,7 +1152,11 @@ mod win {
         if owner_is_us(hwnd) {
             return;
         }
-        let exclude = STATE.with(|s| s.borrow().as_ref().map_or(0, |s| s.exclude));
+        let (exclude, seen_server) = STATE.with(|s| {
+            s.borrow()
+                .as_ref()
+                .map_or((0, 0), |s| (s.exclude, s.seen_server))
+        });
         // The sequence number comes first: a copy made after it changes the
         // number, so the formats checked next can never be those of newer
         // content that this number would then vouch for.
@@ -1150,7 +1173,12 @@ mod win {
         STATE.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {
                 s.offered_seq = if text || image { seq } else { 0 };
-                let _ = s.events.send(FromWin::Local { text, image, files });
+                let _ = s.events.send(FromWin::Local {
+                    text,
+                    image,
+                    files,
+                    seen_server,
+                });
             }
         });
     }
@@ -1360,6 +1388,7 @@ mod tests {
             text,
             image: false,
             files: vec![],
+            seen_server: 0,
         }
     }
 
@@ -1481,6 +1510,48 @@ mod tests {
         });
     }
 
+    /// The Machine drops an offer made before its own latest reached us, so
+    /// it is told what each copy was made after, not what has arrived since.
+    #[test]
+    fn a_copy_is_offered_with_the_remote_serial_it_was_made_after() {
+        let rt = rt();
+        LocalSet::new().block_on(&rt, async {
+            let (out, mut out_rx) = outbound_channel();
+            let (win, _from_bridge) = WinTx::detached();
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
+            bridge.on_peer(
+                ClipboardMsg::Offer {
+                    serial: 9,
+                    mime_types: vec!["text/plain".into()],
+                    files: vec![],
+                    seen_server: None,
+                },
+                Bytes::new(),
+            );
+            // The first copy crossed the remote's offer, the second did not.
+            for seen in [0, 9] {
+                bridge.on_win(FromWin::Local {
+                    text: true,
+                    image: false,
+                    files: vec![],
+                    seen_server: seen,
+                });
+                let (m, _) = out_rx.recv().await.unwrap();
+                assert!(
+                    matches!(m, ClipboardMsg::Offer { seen_server: Some(s), .. } if s == seen),
+                    "{m:?}"
+                );
+            }
+            // Leaving the tab withdraws with all that has arrived.
+            bridge.set_shown(false);
+            let (m, _) = out_rx.recv().await.unwrap();
+            assert!(
+                matches!(m, ClipboardMsg::Offer { seen_server: Some(9), ref mime_types, .. } if mime_types.is_empty()),
+                "{m:?}"
+            );
+        });
+    }
+
     #[test]
     fn a_local_change_is_offered_and_a_non_text_change_withdraws_it() {
         let rt = rt();
@@ -1511,7 +1582,7 @@ mod tests {
                     serial: 2,
                     mime_types: vec![],
                     files: vec![],
-                    seen_server: None,
+                    seen_server: Some(0),
                 }
             );
             assert_eq!(bridge.local_serial.get(), None);
