@@ -80,6 +80,10 @@ struct Cli {
     /// An extra argument for gliff-server (repeatable), e.g. `--server-arg=--headless`.
     #[arg(long = "server-arg", allow_hyphen_values = true)]
     server_args: Vec<String>,
+    /// Keep the local pointer visible on a headless screen. It moves with no
+    /// delay, and the remote pointer drawn into the picture trails it.
+    #[arg(long)]
+    show_local_pointer: bool,
     /// An extra argument for ssh (repeatable), e.g. `--ssh-arg=-J --ssh-arg=jump`.
     #[arg(long = "ssh-arg", allow_hyphen_values = true)]
     ssh_args: Vec<String>,
@@ -194,6 +198,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 server_bin: cli.server_bin,
                 server_args: cli.server_args,
                 ssh_args: cli.ssh_args,
+                show_local_pointer: cli.show_local_pointer,
             };
             for machine in app.machines.restore() {
                 app.start(machine);
@@ -243,6 +248,7 @@ struct Options {
     server_bin: String,
     server_args: Vec<String>,
     ssh_args: Vec<String>,
+    show_local_pointer: bool,
 }
 
 /// What reaches the window from other threads.
@@ -285,7 +291,8 @@ struct Session {
     /// Its last second's stats, kept while its tab is in the background.
     stats: Option<Stats>,
     /// Its video already draws the remote cursor, so the window shows none
-    /// of its own unless the server sends a usable shape.
+    /// of its own unless the server sends a usable shape or
+    /// `--show-local-pointer` asks for both.
     headless: bool,
     /// The remote's cursor, shown while the pointer is over the picture.
     remote_cursor: Option<RemoteCursor>,
@@ -305,6 +312,16 @@ enum RemoteCursor {
     /// The video draws the cursor.
     Hidden,
     Arrow,
+}
+
+/// The look while the remote has given no usable cursor shape: the arrow,
+/// except on a headless screen, whose video already draws the cursor.
+fn shapeless(headless: bool, show_local_pointer: bool) -> RemoteCursor {
+    if headless && !show_local_pointer {
+        RemoteCursor::Hidden
+    } else {
+        RemoteCursor::Arrow
+    }
 }
 
 /// How a Session's worker ended by itself.
@@ -810,19 +827,19 @@ impl App {
         self.redraw_soon();
     }
 
-    /// Keep Session `id`'s cursor shape. One that cannot be shown gives the
-    /// ordinary arrow, or no cursor when the video carries it.
+    /// Keep Session `id`'s cursor shape, or the `shapeless` look for one that
+    /// cannot be shown.
     fn take_cursor(&mut self, event_loop: &ActiveEventLoop, id: u64, shape: &cursor::CursorShape) {
         let custom = cursor::to_rgba(shape).and_then(|c| {
             CustomCursor::from_rgba(c.pixels, c.width, c.height, c.hot_x, c.hot_y).ok()
         });
+        let show_local_pointer = self.options.show_local_pointer;
         let Some(session) = self.session_mut(id) else {
             return;
         };
         session.remote_cursor = Some(match custom {
             Some(source) => RemoteCursor::Shape(event_loop.create_custom_cursor(source)),
-            None if session.headless => RemoteCursor::Hidden,
-            None => RemoteCursor::Arrow,
+            None => shapeless(session.headless, show_local_pointer),
         });
         self.show_cursor_at(self.cursor);
     }
@@ -1035,10 +1052,16 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             UiEvent::Connected { headless, video } => {
+                let show_local_pointer = self.options.show_local_pointer;
                 let Some(session) = self.session_mut(id) else {
                     return;
                 };
                 session.headless = headless;
+                // Before any shape arrives, as in the GTK viewer. The first
+                // picture puts it over the window.
+                session
+                    .remote_cursor
+                    .get_or_insert_with(|| shapeless(headless, show_local_pointer));
                 session.video = video;
                 session.stats = None;
                 // Tell the server the window's size, as the GTK viewer does.
@@ -1326,6 +1349,21 @@ fn forward_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_local_pointer_is_kept_only_when_asked_for() {
+        let cli = |args: &[&str]| Cli::try_parse_from(args).unwrap();
+        assert!(!cli(&["vexdesk", "host"]).show_local_pointer);
+        assert!(cli(&["vexdesk", "--show-local-pointer", "host"]).show_local_pointer);
+    }
+
+    #[test]
+    fn only_a_headless_screen_hides_the_local_pointer_unless_asked_to_keep_it() {
+        assert!(matches!(shapeless(true, false), RemoteCursor::Hidden));
+        assert!(matches!(shapeless(true, true), RemoteCursor::Arrow));
+        assert!(matches!(shapeless(false, false), RemoteCursor::Arrow));
+        assert!(matches!(shapeless(false, true), RemoteCursor::Arrow));
+    }
 
     #[test]
     fn a_button_pressed_off_the_picture_keeps_its_release() {
