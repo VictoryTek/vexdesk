@@ -50,6 +50,9 @@ pub fn evdev_from_scancode(scancode: u32, extended: bool) -> Option<u32> {
         });
     }
     match scancode {
+        // Unextended 0x45 is Pause, though evdev's 0x45 is Num Lock, which
+        // Windows marks extended.
+        0x45 => Some(119),
         0x01..=0x53 | 0x56..=0x58 => Some(scancode),
         0x73 => Some(89),  // ABNT / Ro
         0x7D => Some(124), // Yen
@@ -390,6 +393,22 @@ mod tests {
         assert_eq!(evdev_from_scancode(0x54, false), None);
         assert_eq!(evdev_from_scancode(0x7F, false), None);
         assert_eq!(evdev_from_scancode(0x70, true), None);
+    }
+
+    #[test]
+    fn pause_is_not_num_lock() {
+        let mut f = on();
+        // Both are scan code 0x45; only Num Lock comes as extended.
+        assert_eq!(
+            f.on_key(0x45, false, true, false),
+            Action::Forward {
+                keycode: 119,
+                pressed: true
+            }
+        );
+        // Num Lock goes to Windows, and the window sends it on, so the two
+        // lock states stay in step.
+        assert_eq!(f.on_key(0x45, true, true, false), Action::Pass);
     }
 
     #[test]
