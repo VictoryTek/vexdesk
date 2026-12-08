@@ -13,7 +13,7 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, Codec,
-    ServerMsg, VideoPipeline, PROTOCOL_VERSION,
+    ServerMsg, VideoPipeline, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::{BgraFrame, Decoder};
 use gliff_transport::clipboard::progress::Progress;
@@ -377,16 +377,21 @@ where
     let handshake = async {
         let mut got_ack = false;
         let mut headless = false;
+        let mut server_locks = false;
         loop {
             match reader.read_msg::<ServerMsg>().await? {
                 ServerMsg::HelloAck {
-                    version, session, ..
+                    version,
+                    session,
+                    features,
+                    ..
                 } => {
                     if version != PROTOCOL_VERSION {
                         let why = version_mismatch(PROTOCOL_VERSION, version);
                         return Err(Incompatible(why.into()).into());
                     }
                     headless = session.headless;
+                    server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
                     got_ack = true;
                 }
                 ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
@@ -407,7 +412,13 @@ where
                         scale_milli,
                         (view_width, view_height),
                     )?;
-                    return Ok::<_, anyhow::Error>((cfg, headless, pipeline, fps_cap));
+                    return Ok::<_, anyhow::Error>((
+                        cfg,
+                        headless,
+                        server_locks,
+                        pipeline,
+                        fps_cap,
+                    ));
                 }
                 ServerMsg::Error { code, message, .. } if is_incompatible(code) => {
                     return Err(Incompatible(message).into())
@@ -417,7 +428,7 @@ where
             }
         }
     };
-    let (mut cfg, headless, pipeline, mut fps_cap) = tokio::select! {
+    let (mut cfg, headless, server_locks, pipeline, mut fps_cap) = tokio::select! {
         done = handshake => done?,
         _ = async { while input.recv().await.is_some() {} } => return Ok(()),
     };
@@ -479,6 +490,9 @@ where
         let out_tx = out_tx.clone();
         tokio::spawn(async move {
             while let Some(m) = input.recv().await {
+                if matches!(m, ClientMsg::Locks { .. }) && !server_locks {
+                    continue;
+                }
                 if out_tx.send((m, Bytes::new())).is_err() {
                     return;
                 }
@@ -1105,6 +1119,45 @@ mod tests {
 
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    #[test]
+    fn locks_go_only_to_a_server_that_takes_them() {
+        run_local(async {
+            let locks = ClientMsg::Locks {
+                caps: true,
+                num: false,
+            };
+            let key = ClientMsg::Key {
+                keycode: 30,
+                pressed: true,
+            };
+            for listed in [true, false] {
+                let (mut server, mut window, task) = fake::start(US);
+                assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+                let mut ack = fake::hello_ack(false);
+                if let ServerMsg::HelloAck { features, .. } = &mut ack {
+                    if !listed {
+                        features.clear();
+                    }
+                }
+                server.send(ack).await;
+                server
+                    .send(fake::stream_config(320, 240, ChromaMode::Single420))
+                    .await;
+                assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+                window.input(locks.clone());
+                window.input(key.clone());
+                if listed {
+                    assert_eq!(server.recv().await, locks);
+                }
+                assert_eq!(server.recv().await, key);
+
+                server.drop_stream();
+                fake::ended(task).await.expect("ends cleanly");
+            }
         });
     }
 

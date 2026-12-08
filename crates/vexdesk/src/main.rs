@@ -835,6 +835,12 @@ impl App {
             && !self.typing()
             && self.window.as_ref().is_some_and(|w| w.has_focus())
         {
+            // The keyboard starts going to the Session: its locks first.
+            if !self.grab.is_active() {
+                if let Some(locks) = keys::locks() {
+                    self.send(locks);
+                }
+            }
             self.grab.set_active(true);
             if !self.capture_hinted {
                 self.capture_hinted = true;
@@ -1184,6 +1190,10 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 };
                 let pressed = event.state == ElementState::Pressed;
+                // Caps Lock reaches the window though the grab has sent it.
+                if pressed && self.grab.take_echo(keycode) {
+                    return;
+                }
                 let changed = if pressed {
                     self.pressed.insert(keycode)
                 } else {

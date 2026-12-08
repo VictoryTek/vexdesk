@@ -3,7 +3,8 @@
 //! swallows every key and sends it to the remote machine instead.
 //! Shift+Escape gives the keyboard back to Windows until the window is
 //! clicked, as in the GTK viewer; losing focus gives it back too. F11 is
-//! kept from the remote and toggles fullscreen.
+//! kept from the remote and toggles fullscreen. Caps Lock goes to both, so
+//! the two stay in step, as on Linux.
 //!
 //! The hook runs on its own thread. [`Filter`] holds the decisions and has
 //! no Windows in it, so they are tested here; the hook itself is a thin
@@ -18,6 +19,7 @@ use tokio::sync::mpsc::UnboundedSender;
 const KEY_ESC: u32 = 1;
 const KEY_LEFTSHIFT: u32 = 42;
 const KEY_RIGHTSHIFT: u32 = 54;
+const KEY_CAPSLOCK: u32 = 58;
 const KEY_F11: u32 = 87;
 
 /// The evdev `KEY_*` code for a Windows scan code (set 1), and whether it
@@ -64,6 +66,8 @@ pub enum Action {
     Swallow,
     /// Send it to the remote and keep it from Windows.
     Forward { keycode: u32, pressed: bool },
+    /// Send it to the remote and let Windows have it too (Caps Lock).
+    ForwardAndPass { keycode: u32, pressed: bool },
     /// The release hotkey: the grab is over.
     Release,
     /// F11, the fullscreen toggle: kept from the remote and from Windows.
@@ -91,6 +95,9 @@ pub struct Filter {
     /// F11 is down and its press was taken, so its repeats and release are
     /// too.
     f11: bool,
+    /// Caps Lock presses sent to the remote that the window, which gets them
+    /// too, has not seen yet.
+    echoes: u32,
 }
 
 impl Filter {
@@ -101,6 +108,7 @@ impl Filter {
         if on {
             Vec::new()
         } else {
+            self.echoes = 0;
             std::mem::take(&mut self.held).into_iter().collect()
         }
     }
@@ -157,7 +165,20 @@ impl Filter {
             // Down before the grab began: Windows still counts it as down.
             return Action::Pass;
         }
+        if keycode == KEY_CAPSLOCK {
+            self.echoes += u32::from(pressed);
+            return Action::ForwardAndPass { keycode, pressed };
+        }
         Action::Forward { keycode, pressed }
+    }
+
+    /// Whether the window's press of `keycode` is one already sent from here.
+    pub fn take_echo(&mut self, keycode: u32) -> bool {
+        let echo = keycode == KEY_CAPSLOCK && self.echoes > 0;
+        if echo {
+            self.echoes -= 1;
+        }
+        echo
     }
 }
 
@@ -197,6 +218,10 @@ fn handle(scancode: u32, extended: bool, pressed: bool, injected: bool) -> bool 
         Action::Forward { keycode, pressed } => {
             s.send_key(keycode, pressed);
             true
+        }
+        Action::ForwardAndPass { keycode, pressed } => {
+            s.send_key(keycode, pressed);
+            false
         }
         Action::Release => {
             for keycode in s.filter.set_active(false) {
@@ -243,6 +268,16 @@ impl Grab {
         for keycode in s.filter.set_active(on) {
             s.send_key(keycode, false);
         }
+    }
+
+    /// Whether keys are being grabbed.
+    pub fn is_active(&self) -> bool {
+        shared().is_some_and(|s| s.filter.active)
+    }
+
+    /// Whether the window's press of `keycode` was already sent by the grab.
+    pub fn take_echo(&self, keycode: u32) -> bool {
+        shared().is_some_and(|mut s| s.filter.take_echo(keycode))
     }
 
     /// Stop grabbing, and send keys to `tx` from now on. `None` lets go of
@@ -332,6 +367,7 @@ mod tests {
     const SHIFT: u32 = 0x2A;
     const ESC: u32 = 0x01;
     const F11: u32 = 0x57;
+    const CAPS: u32 = 0x3A;
 
     fn on() -> Filter {
         let mut f = Filter::default();
@@ -472,6 +508,42 @@ mod tests {
         assert!(f.set_active(false).is_empty());
         // And a late release of a key the remote no longer holds is Windows'.
         assert_eq!(f.on_key(A, false, false, false), Action::Pass);
+    }
+
+    #[test]
+    fn caps_lock_goes_to_the_remote_and_to_windows() {
+        let mut f = on();
+        assert_eq!(
+            f.on_key(CAPS, false, true, false),
+            Action::ForwardAndPass {
+                keycode: 58,
+                pressed: true
+            }
+        );
+        // The window sees that press too, and must not send it again.
+        assert!(f.take_echo(58));
+        assert!(!f.take_echo(58));
+        assert_eq!(f.on_key(CAPS, false, true, false), Action::Swallow);
+        assert_eq!(
+            f.on_key(CAPS, false, false, false),
+            Action::ForwardAndPass {
+                keycode: 58,
+                pressed: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_press_the_hook_did_not_send_is_the_windows_to_send() {
+        let mut f = on();
+        assert!(!f.take_echo(58));
+        // An on-screen keyboard's Caps Lock passes the hook by.
+        assert_eq!(f.on_key(CAPS, false, true, true), Action::Pass);
+        assert!(!f.take_echo(58));
+        // A press the window never got is forgotten with the grab.
+        f.on_key(CAPS, false, true, false);
+        f.set_active(false);
+        assert!(!f.take_echo(58));
     }
 
     #[test]
