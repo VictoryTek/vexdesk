@@ -107,6 +107,9 @@ pub enum FromWin {
         /// the two came first.
         seen_server: u32,
     },
+    /// The clipboard now holds another Session's offer, which is not a local
+    /// copy: what was offered earlier is gone.
+    Taken,
     /// An application pastes the remote's text or picture: fetch it and
     /// answer.
     Paste {
@@ -569,7 +572,7 @@ impl Bridge {
                 files,
                 seen_server,
             } if self.shown.get() => self.offer_local(text, image, files, seen_server),
-            FromWin::Local { .. } => self.revoke_local(),
+            FromWin::Local { .. } | FromWin::Taken => self.revoke_local(),
             FromWin::Paste {
                 serial,
                 kind,
@@ -847,7 +850,7 @@ mod win {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use tokio::sync::mpsc::UnboundedSender;
@@ -899,6 +902,14 @@ mod win {
         offered_seq: u32,
         /// The thread joined OLE, so files can go on the clipboard.
         ole: bool,
+    }
+
+    /// The ids of every Session's clipboard thread: what one of them holds
+    /// is a Machine's copy, not a local one.
+    static THREADS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    fn threads() -> std::sync::MutexGuard<'static, Vec<u32>> {
+        THREADS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     thread_local! {
@@ -1006,6 +1017,7 @@ mod win {
                     ole,
                 });
             });
+            threads().push(GetCurrentThreadId());
             wake.store(hwnd as isize, Ordering::Release);
             // Commands queued before the window existed.
             pump(hwnd);
@@ -1022,6 +1034,10 @@ mod win {
         if ole {
             ole::uninit();
         }
+        // Last, as OLE's window may hold the clipboard until just above.
+        // SAFETY: takes no arguments.
+        let this = unsafe { GetCurrentThreadId() };
+        threads().retain(|&t| t != this);
     }
 
     unsafe extern "system" fn wndproc(
@@ -1146,15 +1162,20 @@ mod win {
     /// Whether the clipboard holds our offer: our window's, or the OLE
     /// window's on this thread that holds the remote's files.
     fn owner_is_us(hwnd: HWND) -> bool {
+        // SAFETY: neither call takes arguments.
+        unsafe { GetClipboardOwner() == hwnd || owner_thread() == GetCurrentThreadId() }
+    }
+
+    /// The thread of the window that owns the clipboard, or 0 with no owner.
+    fn owner_thread() -> u32 {
         // SAFETY: no pointers but the owner handle, which may be null or
-        // gone; the call then gives 0, never this thread's id.
-        unsafe {
-            let owner = GetClipboardOwner();
-            owner == hwnd
-                || (!owner.is_null()
-                    && GetWindowThreadProcessId(owner, std::ptr::null_mut())
-                        == GetCurrentThreadId())
-        }
+        // gone; the call then gives 0.
+        unsafe { GetWindowThreadProcessId(GetClipboardOwner(), std::ptr::null_mut()) }
+    }
+
+    /// Whether the clipboard holds any Session's offer, ours or another's.
+    fn owner_is_a_session() -> bool {
+        threads().contains(&owner_thread())
     }
 
     fn available(format: u32) -> bool {
@@ -1162,7 +1183,8 @@ mod win {
         unsafe { IsClipboardFormatAvailable(format) != 0 }
     }
 
-    /// Tell the session what the clipboard holds, unless it is ours.
+    /// Tell the session what the clipboard holds, unless it is ours. Another
+    /// Session's offer is only reported as having taken the clipboard.
     fn report_local(hwnd: HWND) {
         if owner_is_us(hwnd) {
             return;
@@ -1185,8 +1207,16 @@ mod win {
         } else {
             Vec::new()
         };
+        // Looked at last: a Session taking the clipboard after this cannot
+        // have put its formats among those read above.
+        let taken = owner_is_a_session();
         STATE.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {
+                if taken {
+                    s.offered_seq = 0;
+                    let _ = s.events.send(FromWin::Taken);
+                    return;
+                }
                 s.offered_seq = if text || image { seq } else { 0 };
                 let _ = s.events.send(FromWin::Local {
                     text,
@@ -1249,10 +1279,10 @@ mod win {
         }
     }
 
-    /// The bytes of `format`, or None if it is ours or no longer the
-    /// content that was offered.
+    /// The bytes of `format`, or None if a Session holds the clipboard or it
+    /// is no longer the content that was offered.
     fn read_offered(hwnd: HWND, format: u32) -> Option<Vec<u8>> {
-        if owner_is_us(hwnd) || !open(hwnd) {
+        if owner_is_a_session() || !open(hwnd) {
             return None;
         }
         let offered = STATE.with(|s| s.borrow().as_ref().map_or(0, |s| s.offered_seq));
@@ -1568,6 +1598,22 @@ mod tests {
     }
 
     #[test]
+    fn another_sessions_offer_withdraws_ours_without_a_new_one() {
+        let rt = rt();
+        LocalSet::new().block_on(&rt, async {
+            let (out, mut out_rx) = outbound_channel();
+            let (win, _from_bridge) = WinTx::detached();
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
+            bridge.on_win(copied(true));
+            let _offer = out_rx.recv().await.unwrap();
+            bridge.on_win(FromWin::Taken);
+            assert_eq!(bridge.local_serial.get(), None);
+            tokio::task::yield_now().await;
+            assert!(out_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn a_local_change_is_offered_and_a_non_text_change_withdraws_it() {
         let rt = rt();
         LocalSet::new().block_on(&rt, async {
@@ -1743,5 +1789,76 @@ mod tests {
             });
             assert!(answer.try_recv().unwrap().is_err());
         });
+    }
+
+    /// The next report of a clipboard thread, if one comes.
+    #[cfg(windows)]
+    fn next_report(events: &mut mpsc::UnboundedReceiver<FromWin>) -> Option<FromWin> {
+        for _ in 0..200 {
+            if let Ok(event) = events.try_recv() {
+                return Some(event);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    /// Each Session has its own clipboard thread. What one of them holds is
+    /// a Machine's copy, so no other may offer or read it, as in the Linux
+    /// Viewer. Uses the real Windows clipboard.
+    #[cfg(windows)]
+    #[test]
+    fn another_sessions_offer_is_not_a_local_copy() {
+        let (a_tx, mut a_events) = mpsc::unbounded_channel();
+        let (b_tx, mut b_events) = mpsc::unbounded_channel();
+        let (a, b) = (start(a_tx), start(b_tx));
+        // Both threads are listening once each has answered.
+        for (clip, events) in [(&a, &mut a_events), (&b, &mut b_events)] {
+            clip.win.send(ToWin::Resync);
+            assert!(next_report(events).is_some());
+        }
+        let file = ClipboardFile {
+            path: "a.txt".into(),
+            size: 3,
+            dir: false,
+        };
+        // Text alone is held by A's window, files by its OLE window.
+        for (serial, files) in [(1, vec![]), (2, vec![file])] {
+            while b_events.try_recv().is_ok() {}
+            a.win.send(ToWin::Remote {
+                serial,
+                kinds: Kinds {
+                    text: true,
+                    image: false,
+                    files: !files.is_empty(),
+                },
+                files,
+                cancelled: Arc::default(),
+            });
+            // On the change, and again when B's tab is shown.
+            for resync in [false, true] {
+                if resync {
+                    std::thread::sleep(Duration::from_millis(200));
+                    while b_events.try_recv().is_ok() {}
+                    b.win.send(ToWin::Resync);
+                }
+                let report = next_report(&mut b_events).expect("no report");
+                assert!(
+                    matches!(report, FromWin::Taken),
+                    "offer {serial} taken for a local copy (resync: {resync})"
+                );
+            }
+            // A request of B's Machine gets nothing, and A fetches nothing.
+            while a_events.try_recv().is_ok() {}
+            let (reply, answer) = oneshot::channel();
+            b.win.send(ToWin::Read {
+                image: false,
+                reply,
+            });
+            assert_eq!(answer.blocking_recv(), Ok(None));
+            assert!(a_events.try_recv().is_err());
+        }
+        a.shutdown();
+        b.shutdown();
     }
 }
