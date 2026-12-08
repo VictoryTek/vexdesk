@@ -1059,9 +1059,7 @@ impl ApplicationHandler<AppEvent> for App {
                 session.headless = headless;
                 // Before any shape arrives, as in the GTK viewer. The first
                 // picture puts it over the window.
-                session
-                    .remote_cursor
-                    .get_or_insert_with(|| shapeless(headless, show_local_pointer));
+                session.remote_cursor = Some(shapeless(headless, show_local_pointer));
                 session.video = video;
                 session.stats = None;
                 // Tell the server the window's size, as the GTK viewer does.
