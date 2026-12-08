@@ -426,9 +426,9 @@ impl App {
         }
     }
 
-    /// Leave fullscreen if the shown tab, `machine`'s, is no longer tried:
-    /// or the whole screen would stay on a dead stream, as in the Linux
-    /// Viewer. A drop that is retried leaves it be.
+    /// Leave fullscreen if the shown tab, `machine`'s, is no longer tried,
+    /// as the Linux Viewer does, so the whole screen does not stay on a dead
+    /// stream. A drop that is retried leaves it be.
     fn leave_fullscreen_if_given_up(&self, machine: &str) {
         if self.machines.gave_up_on_shown(machine) {
             if let Some(w) = &self.window {
