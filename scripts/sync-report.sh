@@ -85,7 +85,7 @@ $by_hand" ;;
 Fix the failure on \`$BRANCH\`, push, and run \`scripts/check.sh\`."
     else
         what="other"
-        fix="In the run, read the run log, then run the workflow again."
+        fix="In the run, read the log of the failed job, then use \"Re-run failed jobs\". A new run would find the branch already made and not mark the pull request ready or comment on it."
     fi
 }
 

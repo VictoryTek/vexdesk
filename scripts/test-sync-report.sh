@@ -104,6 +104,8 @@ name="a failed report job is reported"
 run MERGE_RESULT=success TEST_RESULT=success REPORT_RESULT=failure \
     SYNC_RESULT=merged BRANCH=sync/upstream-abc -- report
 logged "What failed:** other"
+# A new run would find the branch already made and skip the failed step.
+logged "Re-run failed jobs"
 
 for result in up-to-date merged; do
     name="a good run ($result) closes the issue"
