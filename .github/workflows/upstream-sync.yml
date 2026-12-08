@@ -56,7 +56,10 @@ jobs:
         id: sync
         run: |
           set +e
-          scripts/sync-upstream.sh --summary "$RUNNER_TEMP/summary.md"
+          # TEMPORARY live test of #72; reverted in the next commit.
+          printf 'Live test of the failure path, not a real conflict.\n\n- `Cargo.lock`\n' > "$RUNNER_TEMP/summary.md"
+          echo "result=conflict" >> "$GITHUB_OUTPUT"
+          (exit 3)
           status=$?
           set -e
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
