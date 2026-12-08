@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for scripts/sync-report.sh (and the outputs of sync-upstream.sh it
-# relies on), against a fake gh. Run by scripts/check-local.sh.
+# relies on), against a fake gh. Run by scripts/check-local.sh and, in CI, by
+# .github/workflows/fork-scripts.yml.
 #
 # The fake gh logs each call, and the text of any --body-file, to $LOG, and
 # answers from: ISSUE (the open sync-failure issue), PRS (how many pull
