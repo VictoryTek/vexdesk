@@ -1,6 +1,7 @@
 //! Physical key and button numbers on the wire. The server takes Linux
 //! evdev codes (`KEY_*`, `BTN_*`), so the layout the user types on is the
 //! keymap's business and a key is named by where it sits on the keyboard.
+//! Also reads Windows' lock keys, which the server is told of.
 
 use gliff_proto::ClientMsg;
 use winit::event::MouseButton;
