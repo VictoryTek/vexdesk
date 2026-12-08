@@ -1,6 +1,8 @@
 # Weekly: merge omacom/gliff's main into a branch, test it, and open a pull
 # request in this fork for a person to approve. The git work is in
 # scripts/sync-upstream.sh, which can be run by hand to see what it would do.
+# A failed run opens an issue here, and the next good run closes it
+# (scripts/sync-report.sh).
 #
 # Needs the repository setting "Allow GitHub Actions to create and approve
 # pull requests" (Settings, Actions, General). Pull requests made with the
@@ -38,6 +40,9 @@ jobs:
       changed: ${{ steps.sync.outputs.changed }}
       branch: ${{ steps.sync.outputs.branch }}
       needs_mirror: ${{ steps.sync.outputs.needs_mirror }}
+      result: ${{ steps.sync.outputs.result }}
+      summary: ${{ steps.sync.outputs.summary }}
+      failure: ${{ steps.push.outputs.failure || (steps.push.outcome == 'failure' && 'push-or-pr') || steps.orphan.outputs.failure }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,10 +62,27 @@ jobs:
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           if [ "$status" -eq 3 ]; then
             echo "::error::Merging upstream conflicts; the job summary lists the files."
+            # For the issue the alert job files. Cut well under the size
+            # limit of an issue.
+            {
+              echo "summary<<END_OF_SYNC_SUMMARY"
+              head -c 60000 "$RUNNER_TEMP/summary.md"
+              echo
+              echo "END_OF_SYNC_SUMMARY"
+            } >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
 
+      # An earlier run pushed the branch and could not open its pull request.
+      - name: Check that the branch already made has a pull request
+        id: orphan
+        if: steps.sync.outputs.result == 'already-made'
+        env:
+          BRANCH: ${{ steps.sync.outputs.branch }}
+        run: scripts/sync-report.sh check-branch "$BRANCH"
+
       - name: Push the branch and open a draft pull request
+        id: push
         if: steps.sync.outputs.changed == 'true'
         env:
           BRANCH: ${{ steps.sync.outputs.branch }}
@@ -70,6 +92,7 @@ jobs:
         run: |
           if [ "$TOUCHES_WORKFLOWS" = true ] && [ "$HAVE_TOKEN" != true ]; then
             echo "::error::Upstream changed .github/workflows, which the workflow token cannot push. Add a SYNC_TOKEN secret (workflow scope) or run 'git merge upstream/main' by hand."
+            echo "failure=missing-token" >> "$GITHUB_OUTPUT"
             exit 1
           fi
           git push origin "$BRANCH"
@@ -99,7 +122,7 @@ jobs:
 
   report:
     needs: [merge, test]
-    if: always() && needs.merge.outputs.changed == 'true'
+    if: always() && needs.merge.result == 'success' && needs.merge.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -121,3 +144,26 @@ jobs:
           else
             gh pr comment "$BRANCH" --body "The tests did not pass (${{ needs.test.result }}): ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           fi
+
+  alert:
+    needs: [merge, test, report]
+    if: always() && github.repository != 'omacom/gliff'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Open, update or close the sync-failure issue
+        env:
+          MERGE_RESULT: ${{ needs.merge.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          REPORT_RESULT: ${{ needs.report.result }}
+          SYNC_RESULT: ${{ needs.merge.outputs.result }}
+          FAILURE: ${{ needs.merge.outputs.failure }}
+          BRANCH: ${{ needs.merge.outputs.branch }}
+          SUMMARY: ${{ needs.merge.outputs.summary }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: scripts/sync-report.sh report

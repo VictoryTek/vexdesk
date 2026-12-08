@@ -18,7 +18,8 @@
 # summary).
 #
 # Results go to stdout, to --summary FILE (the pull request text) and, when
-# $GITHUB_OUTPUT is set, to it: changed, branch, needs_mirror, result.
+# $GITHUB_OUTPUT is set, to it: changed, branch, needs_mirror,
+# touches_workflows, result.
 # The backticks in the sed scripts below are literal (markdown).
 # shellcheck disable=SC2016
 set -euo pipefail
@@ -73,6 +74,7 @@ if git show-ref --verify --quiet "refs/heads/$branch" \
     || git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
     echo "already made: $branch exists"
     out changed false
+    out branch "$branch"
     out result already-made
     exit 0
 fi
