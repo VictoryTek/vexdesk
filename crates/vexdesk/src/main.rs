@@ -426,6 +426,17 @@ impl App {
         }
     }
 
+    /// Leave fullscreen if the shown tab, `machine`'s, is no longer tried:
+    /// or the whole screen would stay on a dead stream, as in the Linux
+    /// Viewer. A drop that is retried leaves it be.
+    fn leave_fullscreen_if_given_up(&self, machine: &str) {
+        if self.machines.gave_up_on_shown(machine) {
+            if let Some(w) = &self.window {
+                w.set_fullscreen(None);
+            }
+        }
+    }
+
     /// The tab bar's height in window pixels.
     fn tab_bar_px(&self) -> f64 {
         self.window.as_ref().map_or(0.0, |w| {
@@ -550,6 +561,7 @@ impl App {
                 let reason = format!("Cannot connect to {machine}:\ncannot start: {e}");
                 tracing::error!("{reason}");
                 self.machines.set_status(&machine, Status::Failed(reason));
+                self.leave_fullscreen_if_given_up(&machine);
             }
         }
     }
@@ -608,15 +620,9 @@ impl App {
             End::ByHost(message) => {
                 tracing::info!(machine, %message, "session ended by the host");
                 self.machines.ended_by_host(machine);
-                // Or the whole screen would stay on a dead stream, as in the
-                // Linux Viewer.
-                if self.machines.shown() == Some(machine) {
-                    if let Some(w) = &self.window {
-                        w.set_fullscreen(None);
-                    }
-                }
             }
         }
+        self.leave_fullscreen_if_given_up(machine);
         // The worker has nothing left to do but finish; it is not waited for.
         self.drop_session(session, false);
         self.sync_shown();
