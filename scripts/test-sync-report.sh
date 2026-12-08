@@ -72,7 +72,8 @@ logged "https://github.com/me/fork/actions/runs/1"
 logged '- `Cargo.lock`'
 logged "git merge upstream/main"
 # Upstream text is fenced, so it mentions nobody and links nothing upstream.
-grep -A99 '^~~~~' "$LOG" | grep -qF "@someone" || fail "summary is not fenced"
+fenced=$(sed -n '/^~~~~$/,/^~~~~$/p' "$LOG")
+[[ $fenced == '~~~~'*@someone*'~~~~' ]] || fail "summary is not fenced"
 
 name="a repeat failure comments on the open issue"
 run ISSUE=5 MERGE_RESULT=failure TEST_RESULT=skipped REPORT_RESULT=skipped \

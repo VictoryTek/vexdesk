@@ -46,7 +46,7 @@ open_issue() {
     gh issue list --label sync-failure --state open --json number --jq '.[0].number // empty'
 }
 
-# Sets $what and $fix from the job results.
+# Sets $what and $fix, which the caller declares, from the job results.
 describe() {
     local by_hand='Merge by hand:
 
