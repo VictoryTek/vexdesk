@@ -1028,14 +1028,16 @@ mod win {
             wake.store(0, Ordering::Release);
             RemoveClipboardFormatListener(hwnd);
             DestroyWindow(hwnd);
-            let this = GetCurrentThreadId();
-            threads().retain(|&t| t != this);
         }
         STATE.with(|s| *s.borrow_mut() = None);
         // The clipboard was left clean on Quit, so nothing is rendered here.
         if ole {
             ole::uninit();
         }
+        // Last, as OLE's window may hold the clipboard until just above.
+        // SAFETY: takes no arguments.
+        let this = unsafe { GetCurrentThreadId() };
+        threads().retain(|&t| t != this);
     }
 
     unsafe extern "system" fn wndproc(
@@ -1160,28 +1162,20 @@ mod win {
     /// Whether the clipboard holds our offer: our window's, or the OLE
     /// window's on this thread that holds the remote's files.
     fn owner_is_us(hwnd: HWND) -> bool {
+        // SAFETY: neither call takes arguments.
+        unsafe { GetClipboardOwner() == hwnd || owner_thread() == GetCurrentThreadId() }
+    }
+
+    /// The thread of the window that owns the clipboard, or 0 with no owner.
+    fn owner_thread() -> u32 {
         // SAFETY: no pointers but the owner handle, which may be null or
-        // gone; the call then gives 0, never this thread's id.
-        unsafe {
-            let owner = GetClipboardOwner();
-            owner == hwnd
-                || (!owner.is_null()
-                    && GetWindowThreadProcessId(owner, std::ptr::null_mut())
-                        == GetCurrentThreadId())
-        }
+        // gone; the call then gives 0.
+        unsafe { GetWindowThreadProcessId(GetClipboardOwner(), std::ptr::null_mut()) }
     }
 
     /// Whether the clipboard holds any Session's offer, ours or another's.
     fn owner_is_a_session() -> bool {
-        // SAFETY: as in `owner_is_us`.
-        let thread = unsafe {
-            let owner = GetClipboardOwner();
-            if owner.is_null() {
-                return false;
-            }
-            GetWindowThreadProcessId(owner, std::ptr::null_mut())
-        };
-        threads().contains(&thread)
+        threads().contains(&owner_thread())
     }
 
     fn available(format: u32) -> bool {
@@ -1193,15 +1187,6 @@ mod win {
     /// Session's offer is only reported as having taken the clipboard.
     fn report_local(hwnd: HWND) {
         if owner_is_us(hwnd) {
-            return;
-        }
-        if owner_is_a_session() {
-            STATE.with(|s| {
-                if let Some(s) = s.borrow_mut().as_mut() {
-                    s.offered_seq = 0;
-                    let _ = s.events.send(FromWin::Taken);
-                }
-            });
             return;
         }
         let (exclude, seen_server) = STATE.with(|s| {
@@ -1222,8 +1207,16 @@ mod win {
         } else {
             Vec::new()
         };
+        // Looked at last: a Session taking the clipboard after this cannot
+        // have put its formats among those read above.
+        let taken = owner_is_a_session();
         STATE.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {
+                if taken {
+                    s.offered_seq = 0;
+                    let _ = s.events.send(FromWin::Taken);
+                    return;
+                }
                 s.offered_seq = if text || image { seq } else { 0 };
                 let _ = s.events.send(FromWin::Local {
                     text,
@@ -1855,6 +1848,15 @@ mod tests {
                     "offer {serial} taken for a local copy (resync: {resync})"
                 );
             }
+            // A request of B's Machine gets nothing, and A fetches nothing.
+            while a_events.try_recv().is_ok() {}
+            let (reply, answer) = oneshot::channel();
+            b.win.send(ToWin::Read {
+                image: false,
+                reply,
+            });
+            assert_eq!(answer.blocking_recv(), Ok(None));
+            assert!(a_events.try_recv().is_err());
         }
         a.shutdown();
         b.shutdown();
