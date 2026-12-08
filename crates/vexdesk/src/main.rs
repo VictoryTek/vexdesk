@@ -324,6 +324,13 @@ fn shapeless(headless: bool, show_local_pointer: bool) -> RemoteCursor {
     }
 }
 
+/// Whether a pointer move has to set the look again: it crossed the picture's
+/// edge, or it is back from outside the window (`was_over` is `None`), still
+/// wearing the look it left with.
+fn needs_new_look(was_over: Option<bool>, over: bool) -> bool {
+    was_over != Some(over)
+}
+
 /// How a Session's worker ended by itself.
 enum End {
     /// The connection ended, with the reason if it failed.
@@ -1161,13 +1168,13 @@ impl ApplicationHandler<AppEvent> for App {
                 self.release_keys();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let was_over = self.cursor.and_then(|p| self.to_remote(p)).is_some();
+                let was_over = self.cursor.map(|p| self.to_remote(p).is_some());
                 self.cursor = Some(position);
                 let remote = self.to_remote(position);
                 if let Some((x, y)) = remote {
                     self.send(ClientMsg::PointerMotion { x, y });
                 }
-                if was_over != remote.is_some() {
+                if needs_new_look(was_over, remote.is_some()) {
                     self.show_cursor_at(Some(position));
                 }
             }
@@ -1367,6 +1374,19 @@ mod tests {
         assert!(matches!(shapeless(true, true), RemoteCursor::Arrow));
         assert!(matches!(shapeless(false, false), RemoteCursor::Arrow));
         assert!(matches!(shapeless(false, true), RemoteCursor::Arrow));
+    }
+
+    #[test]
+    fn the_pointer_is_dressed_again_when_it_comes_back_to_the_window() {
+        // Back from outside, onto the tab bar or the picture.
+        assert!(needs_new_look(None, false));
+        assert!(needs_new_look(None, true));
+        // Crossing the picture's edge.
+        assert!(needs_new_look(Some(true), false));
+        assert!(needs_new_look(Some(false), true));
+        // Moving on one side of it.
+        assert!(!needs_new_look(Some(true), true));
+        assert!(!needs_new_look(Some(false), false));
     }
 
     #[test]
