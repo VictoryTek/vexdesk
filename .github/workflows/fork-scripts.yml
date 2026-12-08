@@ -1,0 +1,25 @@
+# The fork's own script tests. Upstream's ci.yml and scripts/check.sh do not
+# run them. Kept apart from upstream-sync.yml, so that a failing test never
+# stops its alert job.
+name: Fork scripts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-scripts-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sync-report:
+    # For the fork; upstream has no sync to report.
+    if: github.repository != 'omacom/gliff'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/test-sync-report.sh
