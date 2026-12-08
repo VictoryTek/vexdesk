@@ -41,6 +41,9 @@ const IDLE_DRAIN: Duration = Duration::from_millis(150);
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// How long the last messages (Bye) get to leave before the worker ends.
 const FLUSH_WAIT: Duration = Duration::from_secs(1);
+/// How long a failed write waits for a notice the server sent before it
+/// closed, as in the Linux Viewer.
+const LAST_NOTICE_WAIT: Duration = Duration::from_millis(200);
 
 /// The geometry a picture was encoded under, which the window needs to map
 /// the pointer. It travels with the picture so the two never disagree.
@@ -565,8 +568,26 @@ where
                 return Ok(());
             }
             written = &mut writes => {
-                written.context("writer task")?.context("write to server")?;
-                return Ok(());
+                let Err(e) = written.context("writer task")?.context("write to server") else {
+                    return Ok(());
+                };
+                // A server that ended the session may close before its notice
+                // is read here, so read what it left before calling it a drop.
+                let notice = async {
+                    loop {
+                        if let ServerMsg::Error { code, message, .. } = reader.read_msg().await? {
+                            return Ok::<_, gliff_transport::Error>(
+                                final_error(code, &message).unwrap_or_else(|| {
+                                    anyhow::anyhow!("server error {code}: {message}")
+                                }),
+                            );
+                        }
+                    }
+                };
+                return Err(match tokio::time::timeout(LAST_NOTICE_WAIT, notice).await {
+                    Ok(Ok(notice)) => notice,
+                    _ => e,
+                });
             }
             event = clip.events.recv(), if clip_open => {
                 match event {
@@ -1112,6 +1133,26 @@ mod tests {
             assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_ENDED_BY_HOST, "ended"))
+                .await;
+            ended_by_host(task).await;
+        });
+    }
+
+    #[test]
+    fn a_notice_behind_a_failed_write_still_ends_as_ended_by_host() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+            server.stop_reading();
+            window.input(ClientMsg::Key {
+                keycode: 30,
+                pressed: true,
+            });
+            tokio::time::sleep(LAST_NOTICE_WAIT / 4).await;
             server
                 .send(ServerMsg::error(gliff_proto::ERROR_ENDED_BY_HOST, "ended"))
                 .await;
