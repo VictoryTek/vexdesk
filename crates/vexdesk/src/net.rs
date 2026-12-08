@@ -171,6 +171,11 @@ fn final_error(code: u16, message: &str) -> Option<anyhow::Error> {
     }
 }
 
+/// The error a server `Error` ends a connected Session with.
+fn server_error(code: u16, message: &str) -> anyhow::Error {
+    final_error(code, message).unwrap_or_else(|| anyhow::anyhow!("server error {code}: {message}"))
+}
+
 /// Where the worker's events go: the window's event loop, or a test's channel.
 #[derive(Clone)]
 enum Sink {
@@ -576,11 +581,7 @@ where
                 let notice = async {
                     loop {
                         if let ServerMsg::Error { code, message, .. } = reader.read_msg().await? {
-                            return Ok::<_, gliff_transport::Error>(
-                                final_error(code, &message).unwrap_or_else(|| {
-                                    anyhow::anyhow!("server error {code}: {message}")
-                                }),
-                            );
+                            return Ok::<_, gliff_transport::Error>(server_error(code, &message));
                         }
                     }
                 };
@@ -741,8 +742,7 @@ where
                 let _ = out_tx.send((ClientMsg::Pong { t }, Bytes::new()));
             }
             ServerMsg::Error { code, message, .. } => {
-                return Err(final_error(code, &message)
-                    .unwrap_or_else(|| anyhow::anyhow!("server error {code}: {message}")));
+                return Err(server_error(code, &message));
             }
             ServerMsg::CursorShape {
                 width,
