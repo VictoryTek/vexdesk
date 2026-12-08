@@ -353,13 +353,28 @@ impl Machines {
     /// in the Linux Viewer, and a click tries again. A Session that was not running is
     /// left alone.
     pub fn incompatible(&mut self, machine: &str, reason: String) {
+        self.give_up(machine, reason);
+    }
+
+    /// The host ended `machine`'s Session: its tab says so and stays
+    /// disconnected until clicked, as in the Linux Viewer. A Session that
+    /// was not running is left alone.
+    pub fn ended_by_host(&mut self, machine: &str) {
+        self.give_up(
+            machine,
+            "Disconnected by the host. Click the tab to reconnect.".into(),
+        );
+    }
+
+    /// Stop trying `machine`'s running Session; its tab shows `message`.
+    fn give_up(&mut self, machine: &str, message: String) {
         let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
             return;
         };
         if !status.running() {
             return;
         }
-        *status = Status::Failed(reason);
+        *status = Status::Failed(message);
         self.retry_at.remove(machine);
     }
 
@@ -644,6 +659,29 @@ mod tests {
         // A stopped Session is left alone.
         m.stop("ana@box");
         m.incompatible("ana@box", "too old".into());
+        assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
+    }
+
+    #[test]
+    fn a_session_the_host_ends_does_not_reconnect_until_clicked() {
+        let mut m = Machines::load(None);
+        let now = Instant::now();
+        m.connect("ana@box");
+        m.set_status("ana@box", Status::Connected);
+        m.ended_by_host("ana@box");
+        assert_eq!(
+            m.status("ana@box"),
+            Some(&Status::Failed(
+                "Disconnected by the host. Click the tab to reconnect.".into()
+            ))
+        );
+        assert_eq!(m.next_retry(), None);
+        assert!(m.due(now + RETRY_DELAY).is_empty());
+        // A click reconnects.
+        assert_eq!(m.connect("ana@box"), Some("ana@box".to_owned()));
+        // A stopped Session is left alone.
+        m.stop("ana@box");
+        m.ended_by_host("ana@box");
         assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
     }
 
