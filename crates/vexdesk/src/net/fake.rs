@@ -176,6 +176,11 @@ impl FakeWindow {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// Whether nothing waits for the Windows clipboard thread.
+    pub fn clipboard_untouched(&self) -> bool {
+        self.to_win.try_recv().is_err()
+    }
+
     /// The next request the session made of the Windows clipboard thread.
     /// It is waited for without blocking, so the session runs meanwhile.
     pub async fn clipboard_request(&self) -> ToWin {
@@ -246,6 +251,11 @@ impl FakeWindow {
 /// keyboard layout `klid` and the session's tab shown. Call it inside a `LocalSet`: the session's
 /// clipboard engine spawns local tasks.
 pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
+    start_with(klid, true)
+}
+
+/// [`start`], with clipboard sharing on or off.
+pub fn start_with(klid: &str, share: bool) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
     // A pipe each way, so one can break while the other still works.
     let (client_rd, server_wr) = tokio::io::duplex(PIPE);
     let (client_wr, server_rd) = tokio::io::duplex(PIPE);
@@ -263,6 +273,7 @@ pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
         win,
         shown: shown_rx,
         cancel: cancel_rx,
+        share,
     };
     let task = tokio::task::spawn_local(async move {
         session(client_rd, client_wr, &ui, input_rx, clip, layout_rx).await

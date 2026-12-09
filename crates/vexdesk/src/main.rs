@@ -87,6 +87,10 @@ struct Cli {
     /// An extra argument for ssh (repeatable), e.g. `--ssh-arg=-J --ssh-arg=jump`.
     #[arg(long = "ssh-arg", allow_hyphen_values = true)]
     ssh_args: Vec<String>,
+    /// Do not share the clipboard, in either direction, with any Machine.
+    /// `clipboard = false` in config.toml does the same.
+    #[arg(long)]
+    no_clipboard: bool,
 }
 
 fn main() -> ExitCode {
@@ -200,7 +204,11 @@ fn run() -> anyhow::Result<ExitCode> {
                 server_args: cli.server_args,
                 ssh_args: cli.ssh_args,
                 show_local_pointer: cli.show_local_pointer,
+                share_clipboard: !cli.no_clipboard && app.machines.clipboard_shared(),
             };
+            if !app.options.share_clipboard {
+                tracing::info!("clipboard sharing is off");
+            }
             for machine in app.machines.restore() {
                 app.start(machine);
             }
@@ -243,13 +251,14 @@ fn run() -> anyhow::Result<ExitCode> {
     })
 }
 
-/// How every Machine is reached, from the command line.
+/// How every Machine is reached, from the command line and the config.
 #[derive(Default)]
 struct Options {
     server_bin: String,
     server_args: Vec<String>,
     ssh_args: Vec<String>,
     show_local_pointer: bool,
+    share_clipboard: bool,
 }
 
 /// What reaches the window from other threads.
@@ -526,7 +535,12 @@ impl App {
         });
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
         let (clip_events_tx, clip_events_rx) = tokio::sync::mpsc::unbounded_channel();
-        let clip = clip::start(clip_events_tx);
+        let share = self.options.share_clipboard;
+        let clip = if share {
+            clip::start(clip_events_tx)
+        } else {
+            clip::off()
+        };
         let (shown, shown_rx) = watch::channel(self.on_screen.as_deref() == Some(&*machine));
         let (cancel_paste, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
         let link = net::ClipLink {
@@ -534,6 +548,7 @@ impl App {
             win: clip.win.clone(),
             shown: shown_rx,
             cancel: cancel_rx,
+            share,
         };
         let password = self.machines.password(&machine).map(str::to_owned);
         match net::spawn(

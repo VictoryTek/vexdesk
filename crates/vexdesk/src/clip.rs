@@ -228,6 +228,20 @@ pub fn start(events: mpsc::UnboundedSender<FromWin>) -> ClipHandle {
     }
 }
 
+/// A handle with no clipboard thread, for when sharing is off: the Windows
+/// clipboard is neither watched nor written.
+pub fn off() -> ClipHandle {
+    let (tx, _) = channel();
+    ClipHandle {
+        win: WinTx {
+            tx,
+            #[cfg(windows)]
+            wake: Arc::new(AtomicIsize::new(0)),
+        },
+        thread: None,
+    }
+}
+
 /// The remote's current offer.
 struct RemoteOffer {
     serial: u32,

@@ -3,8 +3,9 @@
 //! window draws it and the workers report to it.
 //!
 //! The config is `%APPDATA%\VexDesk\config.toml`, in the Linux Viewer's
-//! format (`machines`, `open`, `shown`). ssh passwords are kept here in
-//! memory only, never in the file.
+//! format (`machines`, `open`, `shown`), plus `clipboard`: `false` turns
+//! clipboard sharing off, like `--no-clipboard`. ssh passwords are kept
+//! here in memory only, never in the file.
 //!
 //! A connection that drops (or never comes up) is tried again, as in the
 //! Linux Viewer, to bring the Session back:
@@ -24,7 +25,7 @@ pub fn config_in(app_data: Option<OsString>) -> Option<PathBuf> {
     Some(base.join("VexDesk").join("config.toml"))
 }
 
-/// The config file's contents, key for key the Linux Viewer's.
+/// The config file's contents: the Linux Viewer's keys, and `clipboard`.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct Config {
     /// Every Machine connected to, in the order first connected.
@@ -36,6 +37,9 @@ struct Config {
     /// The Machine shown last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shown: Option<String>,
+    /// Set by hand: `false` turns clipboard sharing off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clipboard: Option<bool>,
 }
 
 impl Config {
@@ -412,6 +416,11 @@ impl Machines {
         }
     }
 
+    /// Whether the config leaves clipboard sharing on.
+    pub fn clipboard_shared(&self) -> bool {
+        self.config.clipboard != Some(false)
+    }
+
     pub fn password(&self, machine: &str) -> Option<&str> {
         self.passwords.get(machine).map(String::as_str)
     }
@@ -464,6 +473,30 @@ mod tests {
 
     fn names(m: &Machines) -> Vec<String> {
         m.tabs().map(|(n, _)| n.to_owned()).collect()
+    }
+
+    #[test]
+    fn clipboard_false_in_the_config_turns_sharing_off_and_stays() {
+        let config = TempConfig::new("clipboard-off");
+        std::fs::create_dir_all(config.0.parent().unwrap()).unwrap();
+        std::fs::write(&config.0, "clipboard = false\n").unwrap();
+
+        let mut machines = Machines::load(config.path());
+        assert!(!machines.clipboard_shared());
+
+        // The app's own saves keep the hand edit.
+        machines.connect("ana@box");
+        assert!(config.text().contains("clipboard = false"));
+        assert!(!Machines::load(config.path()).clipboard_shared());
+    }
+
+    #[test]
+    fn without_the_clipboard_key_sharing_is_on_and_none_is_written() {
+        let config = TempConfig::new("clipboard-default");
+        let mut machines = Machines::load(config.path());
+        assert!(machines.clipboard_shared());
+        machines.connect("ana@box");
+        assert!(!config.text().contains("clipboard"));
     }
 
     #[test]
