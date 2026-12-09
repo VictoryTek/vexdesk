@@ -934,6 +934,8 @@ impl App {
     }
 
     fn release_keys(&mut self) {
+        // Part of a notch is no more the next Session's than a key is.
+        self.wheel = (0, 0);
         for keycode in std::mem::take(&mut self.pressed) {
             self.send(ClientMsg::Key {
                 keycode,
