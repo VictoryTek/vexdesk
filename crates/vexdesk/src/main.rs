@@ -1436,9 +1436,9 @@ mod tests {
         // A touchpad: eight messages of a quarter notch are two steps.
         let steps: Vec<i32> = (0..8).map(|_| notches(&mut rest, 0.25)).collect();
         assert_eq!(steps, [0, 0, 0, 1, 0, 0, 0, 1]);
-        // Thirds, which a float sum would leave short of 1.0.
-        let steps: Vec<i32> = (0..3).map(|_| notches(&mut rest, -40.0 / 120.0)).collect();
-        assert_eq!(steps, [0, 0, -1]);
+        // Forty small parts, which a float sum would leave short of 1.0.
+        let steps: i32 = (0..40).map(|_| notches(&mut rest, -3.0 / 120.0)).sum();
+        assert_eq!(steps, -1);
         // An ordinary wheel: a step per notch, and two in one message.
         assert_eq!(notches(&mut rest, 1.0), 1);
         assert_eq!(notches(&mut rest, -2.0), -2);
