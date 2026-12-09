@@ -44,7 +44,7 @@ use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
 use gliff_transport::clipboard::progress::{Progress, State};
 use gliff_transport::SshTarget;
-use grab::{Grab, Hotkey};
+use grab::{Grab, Hotkey, ReleaseHotkey};
 use gui::{Action, Body, Gui, Scene};
 use machines::{Machines, Status};
 use net::{CursorSlot, Geometry, Slot, Stats, Ui, UiEvent};
@@ -91,6 +91,13 @@ struct Cli {
     /// `clipboard = false` in config.toml does the same.
     #[arg(long)]
     no_clipboard: bool,
+    /// Hotkey that gives the keyboard back to Windows while shortcuts are
+    /// captured. Forms: a chord like `shift+escape`, `ctrl+alt+q` or
+    /// `super+escape`; `double-<key>` for a double tap (e.g.
+    /// `double-escape`); or `none` to disable. Click the screen to capture
+    /// again.
+    #[arg(long, default_value = "shift+escape")]
+    release_hotkey: ReleaseHotkey,
 }
 
 fn main() -> ExitCode {
@@ -158,7 +165,8 @@ fn run() -> anyhow::Result<ExitCode> {
     event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let grab = {
         let proxy = event_loop.create_proxy();
-        Grab::install(move |hotkey| {
+        let release = cli.as_ref().map(|c| c.release_hotkey).unwrap_or_default();
+        Grab::install(release, move |hotkey| {
             let _ = proxy.send_event(match hotkey {
                 Hotkey::Release => AppEvent::GrabReleased,
                 Hotkey::Fullscreen => AppEvent::ToggleFullscreen,
@@ -205,6 +213,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 ssh_args: cli.ssh_args,
                 show_local_pointer: cli.show_local_pointer,
                 share_clipboard: !cli.no_clipboard && app.machines.clipboard_shared(),
+                release_hotkey: cli.release_hotkey,
             };
             if !app.options.share_clipboard {
                 tracing::info!("clipboard sharing is off");
@@ -259,6 +268,7 @@ struct Options {
     ssh_args: Vec<String>,
     show_local_pointer: bool,
     share_clipboard: bool,
+    release_hotkey: ReleaseHotkey,
 }
 
 /// What reaches the window from other threads.
@@ -917,7 +927,9 @@ impl App {
             self.grab.set_active(true);
             if !self.capture_hinted {
                 self.capture_hinted = true;
-                self.show_hint("Shortcuts captured — Shift+Esc to release");
+                if let Some(key) = self.options.release_hotkey.describe() {
+                    self.show_hint(&format!("Shortcuts captured — {key} to release"));
+                }
             }
         }
     }
