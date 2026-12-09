@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 zbus = "5"
+nix.workspace = true

@@ -101,6 +101,28 @@ gliff-gnome-input-probe caps    # taps Caps Lock twice and checks it toggled and
 
 `move` is checked by reading the pointer back through the capture stream.
 
+On Mutter 50 and later (the session's introspection lists `SetKeymap`) the
+viewer's layout is installed instead: `SetKeymap` with the viewer's XKB text
+(a sealed memfd, `lock-keymap` off), and every key goes as a plain key code, so
+characters the server's layout lacks (`ö ß ü`, `й`) and dead keys type as on the
+viewer. Mutter applies the keymap to the whole seat, so the host's own keyboard
+types with the viewer's layout while the session runs. The input gives the seat
+its own keymap back (`SetKeymap` with no type) when it is stopped or dropped,
+which covers the viewer leaving and SIGTERM/SIGINT; after a SIGKILL or crash
+the viewer's layout stays until the host user switches layout once. The keymap
+is the seat's, not the session's: with two inputs on one server (two monitors)
+the last layout set wins, and an input that did not set the seat's current
+keymap may not be able to reset it (not tested). If the
+host switches layout during a session, GNOME sets its own keymap and keys type
+with it until the viewer sends its layout again (the same applies to GNOME's
+per-window input sources, off by default, which switch the keymap on focus). `KeymapCapabilities` is
+declared but never filled in by Mutter 50, so it is not used. If Mutter refuses
+the call, or on Mutter 46 to 49, the keysym path below is used.
+`GLIFF_GNOME_KEYSYMS=1` forces the keysym path. The layout probe checks the
+installed path and that the desktop's layout is back afterwards.
+
+The rest of this section describes the keysym path.
+
 Keys go as keycodes, which Mutter reads with the server's layout, as long as
 the viewer's layout is the server's (or the viewer has sent none, or the
 server has several layouts and the viewer's is the one in use, or, when the one
