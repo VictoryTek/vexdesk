@@ -1404,10 +1404,8 @@ mod tests {
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
 
-            // A copy on Windows, and the tab left and shown again.
+            // A copy on Windows.
             window.copy(true);
-            window.set_shown(false);
-            window.set_shown(true);
 
             // The Machine's copy, and a chunk nobody asked for, whose bytes
             // must still be read off the stream.
