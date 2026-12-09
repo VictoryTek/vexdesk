@@ -88,12 +88,12 @@ fn modifier_of(keycode: u32) -> Option<u8> {
 /// `f1`..`f12`, or one of a few others, in any case.
 fn key_from_name(name: &str) -> Result<u32, String> {
     let n = name.trim().to_ascii_lowercase();
-    const LETTERS: &str = "qwertyuiop";
+    const TOP_ROW: &str = "qwertyuiop";
     const HOME_ROW: &str = "asdfghjkl";
     const BOTTOM_ROW: &str = "zxcvbnm";
     if n.len() == 1 {
         let c = n.chars().next().unwrap_or(' ');
-        if let Some(i) = LETTERS.find(c) {
+        if let Some(i) = TOP_ROW.find(c) {
             return Ok(16 + i as u32);
         }
         if let Some(i) = HOME_ROW.find(c) {
@@ -109,9 +109,12 @@ fn key_from_name(name: &str) -> Result<u32, String> {
     if let Some(f) = n.strip_prefix('f').and_then(|d| d.parse::<u32>().ok()) {
         match f {
             1..=10 => return Ok(58 + f),
-            11 | 12 => return Ok(76 + f),
+            12 => return Ok(88),
             _ => {}
         }
+    }
+    if n == "f11" {
+        return Err("F11 toggles fullscreen and cannot release the grab".into());
     }
     Ok(match n.as_str() {
         "esc" | "escape" => 1,
@@ -397,7 +400,7 @@ impl Filter {
 
     /// [`Filter::on_key`] at a time the caller names, which a double tap
     /// is judged by.
-    pub fn on_key_at(
+    pub(crate) fn on_key_at(
         &mut self,
         scancode: u32,
         extended: bool,
@@ -913,13 +916,9 @@ mod tests {
                 keycode: 88
             })
         );
-        assert_eq!(
-            "f11".parse(),
-            Ok(ReleaseHotkey::Chord {
-                mods: 0,
-                keycode: 87
-            })
-        );
+        // F11 is the fullscreen key.
+        assert!("f11".parse::<ReleaseHotkey>().is_err());
+        assert!("double-f11".parse::<ReleaseHotkey>().is_err());
         assert_eq!(
             "f10".parse(),
             Ok(ReleaseHotkey::Chord {
@@ -968,6 +967,19 @@ mod tests {
         f.on_key(SHIFT, false, true, false);
         assert!(matches!(
             f.on_key(ESC, false, true, false),
+            Action::Forward { .. }
+        ));
+    }
+
+    #[test]
+    fn altgr_is_not_ctrl_alt() {
+        let mut f = filter("ctrl+alt+q");
+        // AltGr is a Left Ctrl with scan code 0x21D, which has no key, then
+        // Right Alt.
+        assert_eq!(f.on_key(0x21D, false, true, false), Action::Pass);
+        f.on_key(0x38, true, true, false);
+        assert!(matches!(
+            f.on_key(Q, false, true, false),
             Action::Forward { .. }
         ));
     }
