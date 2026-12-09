@@ -109,7 +109,9 @@ viewer. Mutter applies the keymap to the whole seat, so the host's own keyboard
 types with the viewer's layout while the session runs. The input gives the seat
 its own keymap back (`SetKeymap` with no type) when it is stopped or dropped,
 which covers the viewer leaving and SIGTERM/SIGINT; after a SIGKILL or crash
-the viewer's layout stays until the host user switches layout once. If the
+the viewer's layout stays until the host user switches layout once. The keymap
+is the seat's, not the session's: with two inputs on one server (two monitors)
+the last layout set wins and the first input to end resets it for both. If the
 host switches layout during a session, GNOME sets its own keymap and keys type
 with it until the viewer sends its layout again. `KeymapCapabilities` is
 declared but never filled in by Mutter 50, so it is not used. If Mutter refuses

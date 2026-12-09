@@ -9,7 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use nix::fcntl::{fcntl, FcntlArg, SealFlag};
 use nix::sys::memfd::{memfd_create, MFdFlags};
 use zbus::blocking::Proxy;
-use zbus::zvariant::{Fd, OwnedValue, Value};
+use zbus::zvariant::{Fd, Value};
 
 /// `keymap-type` 0: an XKB keymap. `xkb-keymap-format` 1: XKB text v1.
 const KEYMAP_TYPE_XKB: u32 = 0;
@@ -121,21 +121,6 @@ impl InputPort {
         self.rd
             .call::<_, _, ()>("SetKeymap", &(options,))
             .context("SetKeymap (reset)")
-    }
-
-    /// The `CurrentKeymap` property: `(name, source)`, source 0 for a keymap
-    /// set outside this session, 1 for one this session set.
-    pub fn current_keymap(&self) -> Result<(Option<String>, Option<u32>)> {
-        let map: HashMap<String, OwnedValue> = self
-            .rd
-            .get_property("CurrentKeymap")
-            .context("CurrentKeymap")?;
-        let name = map
-            .get("name")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .map(str::to_owned);
-        let source = map.get("source").and_then(|v| u32::try_from(v).ok());
-        Ok((name, source))
     }
 }
 

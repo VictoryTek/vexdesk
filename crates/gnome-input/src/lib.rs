@@ -284,14 +284,20 @@ impl Input {
                     .lock()
                     .map_err(|_| anyhow!("input state poisoned"))?;
                 state.set_native(false);
+                // An earlier layout of this session may still be installed.
+                drop(state.take_installed());
+                if let Err(e) = self.port.reset_keymap() {
+                    tracing::warn!(error = %format!("{e:#}"), "cannot give the seat its keymap back");
+                }
                 state.translate(InputCmd::SetKeymap(text))?
             };
             return more.into_iter().try_for_each(|c| self.apply(c));
         }
-        translated?;
+        // The seat's keymap goes back even if the command failed.
         if stop {
             self.reset_keymap();
         }
+        translated?;
         applied
     }
 
