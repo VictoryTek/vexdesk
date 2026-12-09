@@ -6,7 +6,8 @@
 //! Windows clipboard and Windows asks us to render one (`WM_RENDERFORMAT`)
 //! only when an application pastes, which is when it is fetched.
 //!
-//! Text crosses as UTF-8, a picture (`CF_DIB`) as PNG, and copied files
+//! Text crosses as UTF-8, formatted text (`HTML Format`) as `text/html`, a
+//! picture (`CF_DIB`) as PNG, and copied files
 //! (`CF_HDROP`) as the offer's file list, served from disk. The remote's
 //! files go on the Windows clipboard as virtual files, as Remote Desktop
 //! does: an OLE data object names them (`CFSTR_FILEDESCRIPTORW`) and hands
@@ -54,6 +55,8 @@ use tokio::task::JoinSet;
 const READ_WAIT: Duration = Duration::from_secs(10);
 /// The wire type of a picture.
 pub const PNG_MIME: &str = "image/png";
+/// The wire type of formatted text.
+pub const HTML_MIME: &str = "text/html";
 /// How long a paste of files waits, with no file being read, for Windows to
 /// open the next one before the paste counts as over.
 const STREAM_GRACE: Duration = Duration::from_secs(5);
@@ -63,18 +66,20 @@ const STREAM_GRACE: Duration = Duration::from_secs(5);
 pub struct Kinds {
     pub text: bool,
     pub image: bool,
+    pub html: bool,
     pub files: bool,
 }
 
 impl Kinds {
     fn any(self) -> bool {
-        self.text || self.image || self.files
+        self.text || self.image || self.html || self.files
     }
 
     fn has(self, kind: Kind) -> bool {
         match kind {
             Kind::Text => self.text,
             Kind::Image => self.image,
+            Kind::Html => self.html,
         }
     }
 }
@@ -84,6 +89,7 @@ impl Kinds {
 pub enum Kind {
     Text,
     Image,
+    Html,
 }
 
 /// The remote's content, fetched for a paste.
@@ -92,6 +98,7 @@ pub enum Pasted {
     Text(String),
     /// A PNG.
     Image(Vec<u8>),
+    Html(String),
 }
 
 /// From the Windows clipboard thread to the session.
@@ -101,6 +108,7 @@ pub enum FromWin {
     Local {
         text: bool,
         image: bool,
+        html: bool,
         files: Vec<PathBuf>,
         /// The serial of the last remote offer the thread had heard of when
         /// it saw this change, or 0 before any. Only the thread knows which of
@@ -145,10 +153,11 @@ pub enum ToWin {
     /// The Machine's selection changed while its tab was not shown: the
     /// Windows clipboard is left alone, but later copies were made after it.
     Seen { serial: u32 },
-    /// Read the text (as UTF-8) or the picture (as PNG) now on the Windows
+    /// Read the text (as UTF-8), the picture (as PNG) or the formatted text
+    /// (as HTML) now on the Windows
     /// clipboard, for the remote's request.
     Read {
-        image: bool,
+        kind: Kind,
         reply: oneshot::Sender<Option<Vec<u8>>>,
     },
     /// Report the clipboard as it is, once the tab is shown.
@@ -359,7 +368,7 @@ impl Bridge {
         } else {
             // Not a copy, so all that has arrived counts as seen.
             let seen = self.remote.borrow().as_ref().map_or(0, |o| o.serial);
-            self.offer_local(false, false, Vec::new(), seen);
+            self.offer_local(false, false, false, Vec::new(), seen);
         }
     }
 
@@ -398,6 +407,7 @@ impl Bridge {
                 let kinds = Kinds {
                     text: mime_types.iter().any(|m| is_text_mime(m)),
                     image: mime_types.iter().any(|m| m == PNG_MIME),
+                    html: mime_types.iter().any(|m| m == HTML_MIME),
                     files: !files.is_empty(),
                 };
                 let refusing = Arc::new(AtomicBool::new(false));
@@ -436,10 +446,13 @@ impl Bridge {
         }
         match &item {
             ClipboardItem::Mime(m) if kinds.text && is_text_mime(m) => {
-                self.serve_read(id, serial, false)
+                self.serve_read(id, serial, Kind::Text)
             }
             ClipboardItem::Mime(m) if kinds.image && m == PNG_MIME => {
-                self.serve_read(id, serial, true)
+                self.serve_read(id, serial, Kind::Image)
+            }
+            ClipboardItem::Mime(m) if kinds.html && m == HTML_MIME => {
+                self.serve_read(id, serial, Kind::Html)
             }
             ClipboardItem::File(_) => {
                 let Some(path) = self.local_files.borrow().path_for(&item).map(PathBuf::from)
@@ -474,9 +487,9 @@ impl Bridge {
     }
 
     /// Serve the text or the picture the clipboard thread reads now.
-    fn serve_read(&self, id: u32, serial: u32, image: bool) {
+    fn serve_read(&self, id: u32, serial: u32, kind: Kind) {
         let (reply, rx) = oneshot::channel();
-        if !self.win.send(ToWin::Read { image, reply }) {
+        if !self.win.send(ToWin::Read { kind, reply }) {
             self.transfers.refuse(id);
             return;
         }
@@ -509,12 +522,13 @@ impl Bridge {
         self: &Rc<Self>,
         text: bool,
         image: bool,
+        html: bool,
         files: Vec<PathBuf>,
         seen_server: u32,
     ) {
         self.revoke_local();
         if files.is_empty() {
-            self.publish(text, image, LocalFiles::default(), seen_server);
+            self.publish(text, image, html, LocalFiles::default(), seen_server);
             return;
         }
         let generation = self.generation.get();
@@ -532,18 +546,19 @@ impl Bridge {
                 }
             };
             if this.generation.get() == generation {
-                this.publish(text, image, listed, seen_server);
+                this.publish(text, image, html, listed, seen_server);
             }
         });
     }
 
     /// Send the offer; an empty one withdraws the previous one.
-    fn publish(&self, text: bool, image: bool, files: LocalFiles, seen_server: u32) {
+    fn publish(&self, text: bool, image: bool, html: bool, files: LocalFiles, seen_server: u32) {
         let serial = self.last_serial.get().wrapping_add(1);
         self.last_serial.set(serial);
         let kinds = Kinds {
             text,
             image,
+            html,
             files: !files.entries.is_empty(),
         };
         if kinds.any() {
@@ -559,6 +574,9 @@ impl Bridge {
         };
         if image {
             mime_types.push(PNG_MIME.to_string());
+        }
+        if html {
+            mime_types.push(HTML_MIME.to_string());
         }
         let transfers = self.transfers.clone();
         tokio::task::spawn_local(async move {
@@ -578,9 +596,10 @@ impl Bridge {
             FromWin::Local {
                 text,
                 image,
+                html,
                 files,
                 seen_server,
-            } if self.shown.get() => self.offer_local(text, image, files, seen_server),
+            } if self.shown.get() => self.offer_local(text, image, html, files, seen_server),
             FromWin::Local { .. } | FromWin::Taken => self.revoke_local(),
             FromWin::Paste {
                 serial,
@@ -660,6 +679,22 @@ impl Bridge {
                                 String::from_utf8(bytes)
                                     .map(Pasted::Text)
                                     .map_err(|_| "the text is not UTF-8".to_string()),
+                                Ok(()),
+                            ),
+                            Err(e) => (Err(e.to_string()), Err(e)),
+                        };
+                    let _ = reply.send(result);
+                    outcome
+                });
+            }
+            Kind::Html => {
+                self.run_job(describe_mime(HTML_MIME), None, |meter| async move {
+                    let (result, outcome) =
+                        match fetch_bytes(&transfers, HTML_MIME, serial, &meter).await {
+                            Ok(bytes) => (
+                                String::from_utf8(bytes)
+                                    .map(Pasted::Html)
+                                    .map_err(|_| "the HTML is not UTF-8".to_string()),
                                 Ok(()),
                             ),
                             Err(e) => (Err(e.to_string()), Err(e)),
@@ -880,7 +915,9 @@ mod win {
         WM_CLIPBOARDUPDATE, WM_RENDERFORMAT, WNDCLASSW,
     };
 
-    use super::formats::{dib_to_png, parse_dropfiles, png_to_dib};
+    use super::formats::{
+        cf_html_to_html, dib_to_png, html_to_cf_html, parse_dropfiles, png_to_dib,
+    };
     use super::{from_windows_text, ole, to_windows_text, FromWin, Kind, Kinds, Pasted, ToWin};
 
     pub(super) const CF_DIB: u32 = 8;
@@ -937,7 +974,17 @@ mod win {
         match kind {
             Kind::Text => CF_UNICODETEXT,
             Kind::Image => CF_DIB,
+            Kind::Html => html_format(),
         }
+    }
+
+    /// The registered clipboard format `HTML Format`, registered once.
+    pub(super) fn html_format() -> u32 {
+        static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FORMAT.get_or_init(|| {
+            // SAFETY: the name is a NUL-terminated string.
+            unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) }
+        })
     }
 
     /// Wake the thread so it drains its command queue.
@@ -1066,7 +1113,7 @@ mod win {
                 true
             }
             WM_RENDERFORMAT => {
-                let kind = [Kind::Text, Kind::Image]
+                let kind = [Kind::Text, Kind::Image, Kind::Html]
                     .into_iter()
                     .find(|&k| format(k) == wparam as u32);
                 if let Some(kind) = kind {
@@ -1131,17 +1178,19 @@ mod win {
                         s.seen_server = serial;
                     }
                 }),
-                ToWin::Read { image, reply } => {
-                    let read = if image {
-                        read_offered(hwnd, CF_DIB).and_then(|dib| dib_to_png(&dib))
-                    } else {
-                        read_offered(hwnd, CF_UNICODETEXT).map(|bytes| {
+                ToWin::Read { kind, reply } => {
+                    let read = match kind {
+                        Kind::Image => read_offered(hwnd, CF_DIB).and_then(|dib| dib_to_png(&dib)),
+                        Kind::Html => read_offered(hwnd, html_format())
+                            .and_then(|data| cf_html_to_html(&data))
+                            .map(String::into_bytes),
+                        Kind::Text => read_offered(hwnd, CF_UNICODETEXT).map(|bytes| {
                             let units: Vec<u16> = bytes
                                 .chunks_exact(2)
                                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                                 .collect();
                             from_windows_text(&units).into_bytes()
-                        })
+                        }),
                     };
                     let _ = reply.send(read);
                 }
@@ -1211,6 +1260,7 @@ mod win {
         let excluded = exclude != 0 && available(exclude);
         let text = !excluded && available(CF_UNICODETEXT);
         let image = !excluded && available(CF_DIB);
+        let html = !excluded && available(html_format());
         let files = if !excluded && available(CF_HDROP) {
             read_files(hwnd, seq, exclude)
         } else {
@@ -1226,10 +1276,11 @@ mod win {
                     let _ = s.events.send(FromWin::Taken);
                     return;
                 }
-                s.offered_seq = if text || image { seq } else { 0 };
+                s.offered_seq = if text || image || html { seq } else { 0 };
                 let _ = s.events.send(FromWin::Local {
                     text,
                     image,
+                    html,
                     files,
                     seen_server,
                 });
@@ -1247,7 +1298,7 @@ mod win {
         // data later, in WM_RENDERFORMAT.
         unsafe {
             EmptyClipboard();
-            for kind in [Kind::Text, Kind::Image] {
+            for kind in [Kind::Text, Kind::Image, Kind::Html] {
                 if kinds.has(kind) {
                     SetClipboardData(format(kind), std::ptr::null_mut());
                 }
@@ -1363,7 +1414,7 @@ mod win {
             })
             .ok()?;
         let pasted = match kind {
-            Kind::Text => answer.recv_timeout(PASTE_WAIT).ok(),
+            Kind::Text | Kind::Html => answer.recv_timeout(PASTE_WAIT).ok(),
             Kind::Image => match answer.recv_timeout(LONG_PASTE_WAIT) {
                 Ok(answer) => Some(answer),
                 Err(RecvTimeoutError::Timeout) => {
@@ -1384,6 +1435,7 @@ mod win {
                     .flat_map(|u| u.to_le_bytes())
                     .collect(),
             ),
+            Ok(Pasted::Html(html)) => Some(html_to_cf_html(&html)),
             Ok(Pasted::Image(png)) => {
                 let dib = png_to_dib(&png);
                 if dib.is_none() {
@@ -1441,6 +1493,7 @@ mod tests {
         FromWin::Local {
             text,
             image: false,
+            html: false,
             files: vec![],
             seen_server: 0,
         }
@@ -1587,6 +1640,7 @@ mod tests {
                 bridge.on_win(FromWin::Local {
                     text: true,
                     image: false,
+                    html: false,
                     files: vec![],
                     seen_server: seen,
                 });
@@ -1712,7 +1766,7 @@ mod tests {
                 Bytes::new(),
             );
             let Ok(ToWin::Read {
-                image: false,
+                kind: Kind::Text,
                 reply,
             }) = from_bridge.try_recv()
             else {
@@ -1729,6 +1783,65 @@ mod tests {
                 }
             ));
             assert_eq!(&payload[..], "h\u{e9}llo".as_bytes());
+        });
+    }
+
+    #[test]
+    fn formatted_text_is_offered_beside_plain_text_and_read_on_request() {
+        let rt = rt();
+        LocalSet::new().block_on(&rt, async {
+            let (out, mut out_rx) = outbound_channel();
+            let (win, from_bridge) = WinTx::detached();
+            let bridge = Bridge::new(Transfers::new(out, Side::Client), win, true, |_, _| {});
+            bridge.on_win(FromWin::Local {
+                text: true,
+                image: false,
+                html: true,
+                files: vec![],
+                seen_server: 0,
+            });
+            let (m, _) = out_rx.recv().await.unwrap();
+            let ClipboardMsg::Offer { mime_types, .. } = m else {
+                panic!("no offer");
+            };
+            assert!(mime_types.iter().any(|m| m == TEXT_MIME));
+            assert_eq!(mime_types.last().map(String::as_str), Some(HTML_MIME));
+            bridge.on_peer(
+                ClipboardMsg::Request {
+                    id: 2,
+                    serial: 1,
+                    item: ClipboardItem::Mime(HTML_MIME.into()),
+                },
+                Bytes::new(),
+            );
+            let Ok(ToWin::Read {
+                kind: Kind::Html,
+                reply,
+            }) = from_bridge.try_recv()
+            else {
+                panic!("no read request");
+            };
+            reply.send(Some(b"<b>x</b>".to_vec())).unwrap();
+            let (_, payload) = out_rx.recv().await.unwrap();
+            assert_eq!(&payload[..], b"<b>x</b>");
+            // Not offered, not served.
+            bridge.on_win(copied(true));
+            loop {
+                let (m, _) = out_rx.recv().await.unwrap();
+                if matches!(m, ClipboardMsg::Offer { serial: 2, .. }) {
+                    break;
+                }
+            }
+            bridge.on_peer(
+                ClipboardMsg::Request {
+                    id: 4,
+                    serial: 2,
+                    item: ClipboardItem::Mime(HTML_MIME.into()),
+                },
+                Bytes::new(),
+            );
+            let (m, _) = out_rx.recv().await.unwrap();
+            assert_eq!(m, ClipboardMsg::Abort { id: 4 });
         });
     }
 
@@ -1839,6 +1952,7 @@ mod tests {
                 kinds: Kinds {
                     text: true,
                     image: false,
+                    html: false,
                     files: !files.is_empty(),
                 },
                 files,
@@ -1861,7 +1975,7 @@ mod tests {
             while a_events.try_recv().is_ok() {}
             let (reply, answer) = oneshot::channel();
             b.win.send(ToWin::Read {
-                image: false,
+                kind: Kind::Text,
                 reply,
             });
             assert_eq!(answer.blocking_recv(), Ok(None));
