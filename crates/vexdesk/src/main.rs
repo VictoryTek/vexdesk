@@ -183,6 +183,7 @@ fn run() -> anyhow::Result<ExitCode> {
         cursor: None,
         pressed: HashSet::new(),
         kept: HashSet::new(),
+        wheel: (0, 0),
         resize_due: None,
         usage: None,
         failed: false,
@@ -365,6 +366,8 @@ struct App {
     /// Buttons pressed off the picture (the tab bar, the paste box), whose
     /// releases are the window's too.
     kept: HashSet<u32>,
+    /// Wheel travel short of a whole notch, across and down (see `notches`).
+    wheel: (i32, i32),
     resize_due: Option<Instant>,
     /// What the command line was missing, shown instead of everything else.
     usage: Option<String>,
@@ -1305,14 +1308,16 @@ impl ApplicationHandler<AppEvent> for App {
 
 impl App {
     /// winit reports a wheel up as a positive `y`; the protocol, like GTK,
-    /// counts scrolling down as positive.
+    /// counts scrolling down as positive. A precision touchpad and a
+    /// high-resolution wheel send parts of a notch, which Windows does not
+    /// tell from a wheel, so only whole notches are sent.
     fn scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
         let (dx, dy, discrete) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => (
-                f64::from(x) * LINE_PX,
-                -f64::from(y) * LINE_PX,
-                Some((x, -y)),
-            ),
+            MouseScrollDelta::LineDelta(x, y) => {
+                let x = notches(&mut self.wheel.0, x);
+                let y = -notches(&mut self.wheel.1, y);
+                (f64::from(x) * LINE_PX, f64::from(y) * LINE_PX, Some((x, y)))
+            }
             MouseScrollDelta::PixelDelta(p) => (p.x, -p.y, None),
         };
         let stop = phase == TouchPhase::Ended;
@@ -1326,11 +1331,26 @@ impl App {
             self.send(ClientMsg::PointerAxis {
                 axis,
                 value,
-                discrete: step.map(|s| s.signum() as i32),
+                discrete: step,
                 stop,
             });
         }
     }
+}
+
+/// The whole notches in `lines` more of wheel travel, keeping the rest in
+/// `rest`, in the 120ths of a notch Windows counts in. Turning back drops
+/// what the other way had left.
+fn notches(rest: &mut i32, lines: f32) -> i32 {
+    const NOTCH: i32 = 120;
+    let travel = (lines * NOTCH as f32).round() as i32;
+    if travel.signum() * rest.signum() < 0 {
+        *rest = 0;
+    }
+    *rest += travel;
+    let steps = *rest / NOTCH;
+    *rest %= NOTCH;
+    steps
 }
 
 /// Whether a press or release of `button` goes to the remote. Presses off
@@ -1406,5 +1426,23 @@ mod tests {
         assert!(!forward_button(&mut kept, LEFT, true, false));
         assert!(forward_button(&mut kept, LEFT, true, true));
         assert!(forward_button(&mut kept, LEFT, false, true));
+    }
+
+    #[test]
+    fn parts_of_a_notch_add_up_to_one_step() {
+        let mut rest = 0;
+        // A touchpad: eight messages of a quarter notch are two steps.
+        let steps: Vec<i32> = (0..8).map(|_| notches(&mut rest, 0.25)).collect();
+        assert_eq!(steps, [0, 0, 0, 1, 0, 0, 0, 1]);
+        // Thirds, which a float sum would leave short of 1.0.
+        let steps: Vec<i32> = (0..3).map(|_| notches(&mut rest, -40.0 / 120.0)).collect();
+        assert_eq!(steps, [0, 0, -1]);
+        // An ordinary wheel: a step per notch, and two in one message.
+        assert_eq!(notches(&mut rest, 1.0), 1);
+        assert_eq!(notches(&mut rest, -2.0), -2);
+        // Turning back drops what the other way had gathered.
+        assert_eq!(notches(&mut rest, 0.75), 0);
+        assert_eq!(notches(&mut rest, -0.5), 0);
+        assert_eq!(notches(&mut rest, -0.5), -1);
     }
 }
