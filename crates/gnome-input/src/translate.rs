@@ -10,7 +10,7 @@ use crate::active::ActiveLayout;
 use crate::keymap::{Mode, ViewerKeys};
 
 /// One RemoteDesktop input call.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Key {
         code: u32,
@@ -38,6 +38,9 @@ pub enum Call {
         axis: u32,
         steps: i32,
     },
+    /// Install the viewer's keymap (XKB text) on the seat, Mutter's
+    /// `SetKeymap`; keys then go as plain codes.
+    InstallKeymap(String),
 }
 
 const CAPS_LOCK: u32 = 0xffe5;
@@ -69,6 +72,11 @@ pub struct Translator {
     buttons: BTreeSet<u32>,
     extent: (u32, u32),
     stopped: bool,
+    /// Mutter can take the viewer's keymap (`SetKeymap`): install it and send
+    /// key codes, instead of keysyms.
+    native: bool,
+    /// The keymap installed on the seat, when native.
+    installed: Option<String>,
 }
 
 impl Translator {
@@ -85,7 +93,33 @@ impl Translator {
             buttons: BTreeSet::new(),
             extent: (extent.0.max(1), extent.1.max(1)),
             stopped: false,
+            native: false,
+            installed: None,
         }
+    }
+
+    /// Use Mutter's `SetKeymap` for the viewer's layout (`true`), or the
+    /// keysym path (`false`, which also forgets what was installed; the
+    /// caller resets the seat's keymap).
+    pub fn set_native(&mut self, on: bool) {
+        self.native = on;
+        if !on {
+            self.installed = None;
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.native
+    }
+
+    /// The keymap installed on the seat, if any.
+    pub fn installed_keymap(&self) -> Option<&str> {
+        self.installed.as_deref()
+    }
+
+    /// Forget the installed keymap (the seat was given its own back).
+    pub fn take_installed(&mut self) -> Option<String> {
+        self.installed.take()
     }
 
     /// Tell the translator whether the server's Num Lock is on; a viewer
@@ -262,6 +296,15 @@ impl Translator {
             }
             // Keys held under the old layout are let go first, then the new
             // layout takes over from a clean state.
+            InputCmd::SetKeymap(text) if self.native => {
+                if self.installed.as_deref() == Some(text.as_str()) {
+                    return Ok(Vec::new());
+                }
+                let mut calls = self.release_keys();
+                self.installed = Some(text.clone());
+                calls.push(Call::InstallKeymap(text));
+                calls
+            }
             InputCmd::SetKeymap(text) => {
                 if self.viewer.as_ref().is_some_and(|v| v.text() == text) {
                     return Ok(Vec::new());
@@ -329,6 +372,80 @@ mod tests {
 
     fn t() -> Translator {
         Translator::new((1920, 1080))
+    }
+
+    #[test]
+    fn with_native_keymaps_the_viewers_layout_is_installed_and_keys_stay_codes() {
+        let mut t = t();
+        t.set_native(true);
+        // A server layout that differs from the viewer's changes nothing.
+        t.set_server_keymap(1, Some(layout("us")));
+        let de = layout("de");
+        let calls = t.translate(InputCmd::SetKeymap(de.clone())).unwrap();
+        assert_eq!(calls, [Call::InstallKeymap(de.clone())]);
+        assert_eq!(t.installed_keymap(), Some(de.as_str()));
+        assert_eq!(t.key_mode(), None);
+        // The same layout again installs nothing.
+        assert!(t.translate(InputCmd::SetKeymap(de)).unwrap().is_empty());
+        // Keys go as plain codes.
+        assert_eq!(
+            t.translate(InputCmd::Key {
+                code: 21,
+                pressed: true
+            })
+            .unwrap(),
+            [Call::Key {
+                code: 21,
+                pressed: true
+            }]
+        );
+    }
+
+    #[test]
+    fn a_new_native_keymap_lets_go_of_held_keys_first() {
+        let mut t = t();
+        t.set_native(true);
+        t.translate(InputCmd::SetKeymap(layout("de"))).unwrap();
+        t.translate(InputCmd::Key {
+            code: 30,
+            pressed: true,
+        })
+        .unwrap();
+        let fr = layout("fr");
+        let calls = t.translate(InputCmd::SetKeymap(fr.clone())).unwrap();
+        assert_eq!(
+            calls,
+            [
+                Call::Key {
+                    code: 30,
+                    pressed: false
+                },
+                Call::InstallKeymap(fr)
+            ]
+        );
+    }
+
+    #[test]
+    fn without_native_the_keysym_path_is_unchanged() {
+        let mut t = t();
+        t.set_server_keymap(1, Some(layout("us")));
+        let calls = t.translate(InputCmd::SetKeymap(layout("de"))).unwrap();
+        assert!(calls.iter().all(|c| !matches!(c, Call::InstallKeymap(_))));
+        assert_eq!(t.key_mode(), Some(Mode::Keysyms));
+        assert_eq!(t.installed_keymap(), None);
+    }
+
+    #[test]
+    fn giving_up_native_falls_back_to_keysyms_for_the_same_layout() {
+        let mut t = t();
+        t.set_server_keymap(1, Some(layout("us")));
+        t.set_native(true);
+        let de = layout("de");
+        t.translate(InputCmd::SetKeymap(de.clone())).unwrap();
+        t.set_native(false);
+        assert_eq!(t.installed_keymap(), None);
+        t.translate(InputCmd::SetKeymap(de)).unwrap();
+        assert_eq!(t.key_mode(), Some(Mode::Keysyms));
     }
 
     #[test]

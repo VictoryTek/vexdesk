@@ -511,15 +511,20 @@ fn work(requests: Sender<Request>) -> bool {
                 None => "layout in use not known".to_owned(),
             };
             println!(
-                "       {} keys go as {:?} ({active}); {}",
+                "       {} keys go as {:?}, SetKeymap {} ({active}); {}",
                 s.layout,
                 input.key_mode(),
+                if input.is_native() {
+                    "used"
+                } else {
+                    "not used"
+                },
                 describe(&viewer, server)
             );
         }
         match result {
             Ok(got) if got == s.expect => ok(s.what, format!("{got:?}")),
-            Ok(got) if s.known_limit && got.is_empty() => ok(
+            Ok(got) if s.known_limit && got.is_empty() && !input.is_native() => ok(
                 s.what,
                 "nothing typed (known limit: the server's layout has no key for it)",
             ),
@@ -532,7 +537,42 @@ fn work(requests: Sender<Request>) -> bool {
             Err(e) => healthy &= fail(s.what, e),
         }
     }
+    if let Some(before) = server_text.as_deref() {
+        if input.is_native() {
+            println!(
+                "       while installed, the seat's keymap {} the desktop's own",
+                if in_use.text().as_deref() == Some(before) {
+                    "SAME AS (the check below proves nothing)"
+                } else {
+                    "differs from"
+                }
+            );
+        }
+    }
     drop(input);
+    // The viewer's keymap is on the whole seat while it is installed; once
+    // the input is gone the desktop's own layout has to be back.
+    if let Some(before) = server_text.as_deref() {
+        let mut back = false;
+        for _ in 0..30 {
+            if in_use.text().as_deref() == Some(before) {
+                back = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if back {
+            ok(
+                "host layout",
+                "the desktop's own layout is back after the input ended",
+            );
+        } else {
+            healthy &= fail(
+                "host layout",
+                "the desktop's layout did not come back within 3 s",
+            );
+        }
+    }
     healthy
 }
 

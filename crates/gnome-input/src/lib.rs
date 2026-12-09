@@ -191,11 +191,32 @@ impl Input {
     /// `stream` is the D-Bus path of the stream the pointer is positioned in
     /// (`gnome_ipc::Stream::path`); `extent` is its logical size.
     pub fn new(port: InputPort, stream: impl Into<String>, extent: (u32, u32)) -> Self {
+        let mut translator = Translator::new(extent);
+        // Mutter 50 and later take the viewer's keymap; older ones keep the
+        // keysym path. `GLIFF_GNOME_KEYSYMS=1` forces the keysym path.
+        let native = std::env::var_os("GLIFF_GNOME_KEYSYMS").is_none_or(|v| v != "1")
+            && port.supports_set_keymap();
+        translator.set_native(native);
+        tracing::info!(native, "viewer layouts reach Mutter with SetKeymap");
         Self {
             port,
             stream: stream.into(),
-            state: Mutex::new(Translator::new(extent)),
+            state: Mutex::new(translator),
             server: ServerKeymap::unknown(),
+        }
+    }
+
+    /// Give the seat its own keymap back, if the viewer's is installed.
+    fn reset_keymap(&self) {
+        let installed = self
+            .state
+            .lock()
+            .map(|mut s| s.take_installed())
+            .unwrap_or_else(|e| e.into_inner().take_installed());
+        if installed.is_some() {
+            if let Err(e) = self.port.reset_keymap() {
+                tracing::warn!(error = %format!("{e:#}"), "cannot give the seat its keymap back");
+            }
         }
     }
 
@@ -205,12 +226,19 @@ impl Input {
         self
     }
 
+    /// Whether the viewer's layout goes to Mutter with `SetKeymap` (probes
+    /// print it).
+    pub fn is_native(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.is_native())
+    }
+
     /// How keys go now, once a viewer layout has been set (probes print it).
     pub fn key_mode(&self) -> Option<KeyMode> {
         self.state.lock().ok()?.key_mode()
     }
 
     pub fn send(&self, cmd: InputCmd) -> Result<()> {
+        let stop = matches!(cmd, InputCmd::Stop);
         // A new viewer layout starts with the keypad as the server has it,
         // and locks are toggled from where the server's are.
         let locks = match cmd {
@@ -233,8 +261,37 @@ impl Input {
         if let Ok(more) = &translated {
             calls.extend(more.iter().cloned());
         }
-        let applied = calls.into_iter().try_for_each(|c| self.apply(c));
+        let mut keymap_refused = None;
+        let applied = calls.into_iter().try_for_each(|c| match c {
+            Call::InstallKeymap(text) => {
+                let result = self.port.set_keymap(&text, 0);
+                if result.is_err() {
+                    keymap_refused = Some(text);
+                }
+                result
+            }
+            c => self.apply(c),
+        });
+        if let Some(text) = keymap_refused {
+            // Mutter refused the keymap: this layout, and the rest of the
+            // session, go as keysyms.
+            if let Err(e) = &applied {
+                tracing::warn!(error = %format!("{e:#}"), "SetKeymap refused; keys go as keysyms");
+            }
+            let more = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow!("input state poisoned"))?;
+                state.set_native(false);
+                state.translate(InputCmd::SetKeymap(text))?
+            };
+            return more.into_iter().try_for_each(|c| self.apply(c));
+        }
         translated?;
+        if stop {
+            self.reset_keymap();
+        }
         applied
     }
 
@@ -246,6 +303,7 @@ impl Input {
             Call::Motion { x, y } => self.port.motion_absolute(&self.stream, x, y),
             Call::Axis { dx, dy, flags } => self.port.axis(dx, dy, flags),
             Call::AxisDiscrete { axis, steps } => self.port.axis_discrete(axis, steps),
+            Call::InstallKeymap(text) => self.port.set_keymap(&text, 0),
         }
     }
 }
@@ -254,6 +312,7 @@ impl Drop for Input {
     /// Do not leave a key or button held when the input goes away.
     fn drop(&mut self) {
         let _ = self.send(InputCmd::ReleaseAll);
+        self.reset_keymap();
     }
 }
 

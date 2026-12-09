@@ -601,3 +601,9 @@ The steps of #1 that have no section of their own above. Each one's pull request
 - Paste progress bar and cancel (#13, PR #31).
 - Parity with the Linux viewer (#32): Adwaita look (#33, PR #48), address bar in the tab bar (#34, PR #50), drag tabs to reorder (#35, PR #51), stats overlay (#36, PR #52), fullscreen (#37, PR #53), capture hint toast (#38, PR #54), paste progress overlay (#39, PR #55), password prompt as a dialog (#49, PR #58). The side-by-side screenshots in #32's acceptance list were dropped by the owner.
 - Still open after M7: the link-adaptation check on a throttled link (see "M7: 4:4:4 in vexdesk"), signing the MSI, and GPU decode on Windows (deferred).
+
+### GNOME: the viewer's layout with Mutter's `SetKeymap` (#99, 2026-12-09)
+
+On Mutter 50.6 (NVIDIA desktop, `us` server) `SetKeymap` works when called as the D-Bus XML says: `keymap-type` 0, `xkb-keymap-format` 1, `xkb-keymap` as a memfd file descriptor sealed against grow, shrink and write, holding the text and a NUL; no `lock-keymap`. The M0 refusal was a wrong call. `KeymapCapabilities` is declared but never set in Mutter's source (gnome-50 or main), so support is read from the session's introspection and, if the call fails, the keysym path is used. Closing a session does not reset the seat's keymap (`meta_remote_desktop_session_close` only drops handlers): `SetKeymap` with no `keymap-type` does, and the input does that on stop and drop. SIGKILL leaves the viewer's keymap until the host switches layout.
+
+Probe (`gliff-gnome-layout-probe`, native path): all 15 scenarios pass, including `ö ß ü` on `de` and `й` on `ru`, which typed nothing on the keysym path; no GNOME Shell crash in the journal over four runs; the desktop's own keymap is read back after the input ends (the probe checks that it differed while installed). Not run: a multi-layout server and a host layout switch during a session.
