@@ -206,15 +206,23 @@ impl Input {
         }
     }
 
-    /// Give the seat its own keymap back, if the viewer's is installed.
+    /// Give the seat its own keymap back, if the viewer's is installed. The
+    /// marker stays until that works, so a later call tries again.
     fn reset_keymap(&self) {
-        let installed = self
-            .state
-            .lock()
-            .map(|mut s| s.take_installed())
-            .unwrap_or_else(|e| e.into_inner().take_installed());
-        if installed.is_some() {
-            if let Err(e) = self.port.reset_keymap() {
+        let installed = self.state.lock().map_or_else(
+            |e| e.into_inner().installed_keymap().is_some(),
+            |s| s.installed_keymap().is_some(),
+        );
+        if !installed {
+            return;
+        }
+        match self.port.reset_keymap() {
+            Ok(()) => {
+                if let Ok(mut s) = self.state.lock() {
+                    drop(s.take_installed());
+                }
+            }
+            Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "cannot give the seat its keymap back");
             }
         }
@@ -264,7 +272,7 @@ impl Input {
         let mut keymap_refused = None;
         let applied = calls.into_iter().try_for_each(|c| match c {
             Call::InstallKeymap(text) => {
-                let result = self.port.set_keymap(&text, 0);
+                let result = self.port.set_keymap(&text);
                 if result.is_err() {
                     keymap_refused = Some(text);
                 }
@@ -278,17 +286,14 @@ impl Input {
             if let Err(e) = &applied {
                 tracing::warn!(error = %format!("{e:#}"), "SetKeymap refused; keys go as keysyms");
             }
+            // An earlier layout of this session may still be installed.
+            self.reset_keymap();
             let more = {
                 let mut state = self
                     .state
                     .lock()
                     .map_err(|_| anyhow!("input state poisoned"))?;
                 state.set_native(false);
-                // An earlier layout of this session may still be installed.
-                drop(state.take_installed());
-                if let Err(e) = self.port.reset_keymap() {
-                    tracing::warn!(error = %format!("{e:#}"), "cannot give the seat its keymap back");
-                }
                 state.translate(InputCmd::SetKeymap(text))?
             };
             return more.into_iter().try_for_each(|c| self.apply(c));
@@ -309,7 +314,7 @@ impl Input {
             Call::Motion { x, y } => self.port.motion_absolute(&self.stream, x, y),
             Call::Axis { dx, dy, flags } => self.port.axis(dx, dy, flags),
             Call::AxisDiscrete { axis, steps } => self.port.axis_discrete(axis, steps),
-            Call::InstallKeymap(text) => self.port.set_keymap(&text, 0),
+            Call::InstallKeymap(text) => self.port.set_keymap(&text),
         }
     }
 }

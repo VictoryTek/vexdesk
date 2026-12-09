@@ -422,6 +422,12 @@ impl Backend for GnomeBackend {
         );
         let input = gnome_input::Input::new(held.session().input(), held.stream_path(), extent)
             .with_server_keymap(self.server_keymap.clone());
+        // The layout the viewer said it has in its Hello.
+        if let Some(keymap) = config.keymap.clone() {
+            if let Err(e) = input.send(gnome_input::InputCmd::SetKeymap(keymap)) {
+                tracing::warn!(error = %format!("{e:#}"), "cannot apply the viewer's keymap");
+            }
+        }
         Ok(Box::new(GnomeInput { input, _held: held }))
     }
 

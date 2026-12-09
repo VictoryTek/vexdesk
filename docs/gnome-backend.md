@@ -113,7 +113,8 @@ the viewer's layout stays until the host user switches layout once. The keymap
 is the seat's, not the session's: with two inputs on one server (two monitors)
 the last layout set wins and the first input to end resets it for both. If the
 host switches layout during a session, GNOME sets its own keymap and keys type
-with it until the viewer sends its layout again. `KeymapCapabilities` is
+with it until the viewer sends its layout again (the same applies to GNOME's
+per-window input sources, off by default, which switch the keymap on focus). `KeymapCapabilities` is
 declared but never filled in by Mutter 50, so it is not used. If Mutter refuses
 the call, or on Mutter 46 to 49, the keysym path below is used.
 `GLIFF_GNOME_KEYSYMS=1` forces the keysym path. The layout probe checks the

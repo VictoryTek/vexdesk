@@ -101,13 +101,12 @@ impl InputPort {
     /// it. Mutter applies it to the whole seat, the host's own keyboard
     /// included, until [`InputPort::reset_keymap`] or a change on the host.
     /// `lock-keymap` stays off: it breaks input methods.
-    pub fn set_keymap(&self, text: &str, layout_index: u32) -> Result<()> {
+    pub fn set_keymap(&self, text: &str) -> Result<()> {
         let fd = sealed_keymap_fd(text)?;
         let mut options: HashMap<&str, Value> = HashMap::new();
         options.insert("keymap-type", Value::from(KEYMAP_TYPE_XKB));
         options.insert("xkb-keymap-format", Value::from(KEYMAP_FORMAT_TEXT_V1));
         options.insert("xkb-keymap", Value::from(Fd::from(fd)));
-        options.insert("xkb-keymap-layout-index", Value::from(layout_index));
         options.insert("lock-keymap", Value::from(false));
         self.rd
             .call::<_, _, ()>("SetKeymap", &(options,))
