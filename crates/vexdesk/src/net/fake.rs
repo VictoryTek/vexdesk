@@ -23,6 +23,8 @@ use crate::clip::{FromWin, ToWin, WinTx};
 
 /// How long a test waits for something the session should do at once.
 const WAIT: Duration = Duration::from_secs(5);
+/// How long a test listens before taking it that nothing is coming.
+const QUIET: Duration = Duration::from_millis(100);
 /// Room in the in-memory pipe: more than any frame a test sends.
 const PIPE: usize = 4 << 20;
 
@@ -39,6 +41,13 @@ impl FakeServer {
             .await
             .expect("the session sent nothing")
             .expect("read from the session")
+    }
+
+    /// Whether the session sends nothing for a while, which also gives it
+    /// time to take what the window did.
+    pub async fn hears_nothing(&mut self) -> bool {
+        let next = self.reader.read_msg::<ClientMsg>();
+        tokio::time::timeout(QUIET, next).await.is_err()
     }
 
     /// The payload of `len` bytes after the message just received.

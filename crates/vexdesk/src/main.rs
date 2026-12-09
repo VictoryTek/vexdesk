@@ -87,7 +87,7 @@ struct Cli {
     /// An extra argument for ssh (repeatable), e.g. `--ssh-arg=-J --ssh-arg=jump`.
     #[arg(long = "ssh-arg", allow_hyphen_values = true)]
     ssh_args: Vec<String>,
-    /// Do not share the clipboard, in either direction, with any Machine.
+    /// Disable clipboard sharing in both directions for every tab.
     /// `clipboard = false` in config.toml does the same.
     #[arg(long)]
     no_clipboard: bool,

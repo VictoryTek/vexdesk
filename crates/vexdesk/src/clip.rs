@@ -166,8 +166,8 @@ pub struct WinTx {
 }
 
 impl WinTx {
-    /// A sender with no thread behind it, and the receiving end, for tests.
-    #[cfg(test)]
+    /// A sender with no thread behind it, and the receiving end, which
+    /// tests read and [`off`] drops.
     pub fn detached() -> (Self, std::sync::mpsc::Receiver<ToWin>) {
         let (tx, rx) = channel();
         (
@@ -231,13 +231,8 @@ pub fn start(events: mpsc::UnboundedSender<FromWin>) -> ClipHandle {
 /// A handle with no clipboard thread, for when sharing is off: the Windows
 /// clipboard is neither watched nor written.
 pub fn off() -> ClipHandle {
-    let (tx, _) = channel();
     ClipHandle {
-        win: WinTx {
-            tx,
-            #[cfg(windows)]
-            wake: Arc::new(AtomicIsize::new(0)),
-        },
+        win: WinTx::detached().0,
         thread: None,
     }
 }

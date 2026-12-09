@@ -1404,8 +1404,13 @@ mod tests {
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
 
-            // A copy on Windows.
+            // A copy on Windows, then the tab left and shown again.
             window.copy(true);
+            assert!(server.hears_nothing().await);
+            window.set_shown(false);
+            assert!(server.hears_nothing().await);
+            window.set_shown(true);
+            assert!(server.hears_nothing().await);
 
             // The Machine's copy, and a chunk nobody asked for, whose bytes
             // must still be read off the stream.
@@ -1425,9 +1430,10 @@ mod tests {
             };
             server.send_with_payloads(data, &[b"abc"]).await;
 
-            // The Pong is the first thing sent back: no offer went before it.
+            // The Pong shows both were taken.
             server.send(ServerMsg::Ping { t: 1 }).await;
             assert!(matches!(server.recv().await, ClientMsg::Pong { t: 1 }));
+            assert!(server.hears_nothing().await);
             assert!(window.clipboard_untouched());
 
             server.drop_stream();
