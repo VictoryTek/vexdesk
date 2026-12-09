@@ -99,13 +99,10 @@ impl Translator {
     }
 
     /// Use Mutter's `SetKeymap` for the viewer's layout (`true`), or the
-    /// keysym path (`false`, which also forgets what was installed; the
-    /// caller resets the seat's keymap).
+    /// keysym path (`false`). What is installed stays marked until the
+    /// caller has reset the seat's keymap ([`Translator::take_installed`]).
     pub fn set_native(&mut self, on: bool) {
         self.native = on;
-        if !on {
-            self.installed = None;
-        }
     }
 
     pub fn is_native(&self) -> bool {
@@ -443,7 +440,9 @@ mod tests {
         let de = layout("de");
         t.translate(InputCmd::SetKeymap(de.clone())).unwrap();
         t.set_native(false);
-        assert_eq!(t.installed_keymap(), None);
+        // The seat still holds the refused layout's predecessor until reset.
+        assert_eq!(t.installed_keymap(), Some(de.as_str()));
+        t.take_installed();
         t.translate(InputCmd::SetKeymap(de)).unwrap();
         assert_eq!(t.key_mode(), Some(Mode::Keysyms));
     }

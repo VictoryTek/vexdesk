@@ -94,7 +94,7 @@ impl InputPort {
         };
         proxy
             .call::<_, _, String>("Introspect", &())
-            .is_ok_and(|xml| xml.contains("name=\"SetKeymap\""))
+            .is_ok_and(|xml| introspection_has_set_keymap(&xml))
     }
 
     /// Make `text` (XKB text v1) the keymap of the seat, key codes read with
@@ -123,6 +123,11 @@ impl InputPort {
     }
 }
 
+/// Whether a session's introspection XML lists the `SetKeymap` method.
+fn introspection_has_set_keymap(xml: &str) -> bool {
+    xml.contains("<method name=\"SetKeymap\"")
+}
+
 /// `text` and a closing NUL in a memfd sealed against growing, shrinking and
 /// writing, as Mutter requires of a keymap it reads.
 fn sealed_keymap_fd(text: &str) -> Result<OwnedFd> {
@@ -149,6 +154,20 @@ fn sealed_keymap_fd(text: &str) -> Result<OwnedFd> {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn set_keymap_is_found_in_the_introspection_xml() {
+        let with = r#"<interface name="x"><method name="SetKeymap"><arg/></method>
+            <method name="SetKeymapLayoutIndex"/></interface>"#;
+        let without = r#"<interface name="x"><method name="NotifyKeyboardKeycode"/>
+            <property name="Keymap" type="s"/></interface>"#;
+        assert!(introspection_has_set_keymap(with));
+        // Mutter 46 to 49: no such method, and no false hit on a longer name.
+        assert!(!introspection_has_set_keymap(without));
+        assert!(!introspection_has_set_keymap(
+            r#"<method name="SetKeymapLayoutIndex"/>"#
+        ));
+    }
 
     #[test]
     fn the_keymap_fd_holds_the_text_and_a_nul_and_is_sealed() {
