@@ -1,7 +1,8 @@
 //! Windows clipboard formats as the wire carries them: a `CF_HDROP` file list
 //! (a `DROPFILES` block), the remote's file list as a `FILEGROUPDESCRIPTORW`
-//! and a `CF_DIB` picture, which crosses as PNG. Pure byte work, so it is
-//! tested on any platform.
+//! a `CF_DIB` picture, which crosses as PNG, and `HTML Format` (CF_HTML),
+//! which crosses as `text/html`. Pure byte work, so it is tested on any
+//! platform.
 
 use gliff_proto::ClipboardFile;
 
@@ -220,6 +221,60 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const HTML_PREFIX: &str = "<html><body>\r\n<!--StartFragment-->";
+const HTML_SUFFIX: &str = "<!--EndFragment-->\r\n</body></html>";
+/// Digits of each offset in the CF_HTML header.
+const HEADER_FIELD: usize = 10;
+
+/// `html` as CF_HTML (`HTML Format`): a header of UTF-8 byte offsets, then
+/// the fragment between its markers inside a minimal page, NUL-terminated.
+pub fn html_to_cf_html(html: &str) -> Vec<u8> {
+    let head = |start_html: usize, end_html: usize, start_frag: usize, end_frag: usize| {
+        format!(
+            "Version:0.9\r\nStartHTML:{start_html:0w$}\r\nEndHTML:{end_html:0w$}\r\nStartFragment:{start_frag:0w$}\r\nEndFragment:{end_frag:0w$}\r\n",
+            w = HEADER_FIELD
+        )
+    };
+    // The offsets are fixed-width, so the header's length does not depend on
+    // them.
+    let len = head(0, 0, 0, 0).len();
+    let start_frag = len + HTML_PREFIX.len();
+    let end_frag = start_frag + html.len();
+    let end_html = end_frag + HTML_SUFFIX.len();
+    let mut out = head(len, end_html, start_frag, end_frag).into_bytes();
+    out.extend_from_slice(HTML_PREFIX.as_bytes());
+    out.extend_from_slice(html.as_bytes());
+    out.extend_from_slice(HTML_SUFFIX.as_bytes());
+    out.push(0);
+    out
+}
+
+/// The value of a header field of CF_HTML, such as `StartFragment`.
+fn header_field(header: &str, name: &str) -> Option<usize> {
+    header
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The HTML fragment of CF_HTML bytes, found by the header's offsets. `None`
+/// if the header is missing or its offsets do not fit the data or fall
+/// inside a UTF-8 character.
+pub fn cf_html_to_html(data: &[u8]) -> Option<String> {
+    let data = data.strip_suffix(&[0]).unwrap_or(data);
+    // The header is ASCII and ends before the first tag.
+    let header_end = data.iter().position(|&b| b == b'<').unwrap_or(data.len());
+    let header = std::str::from_utf8(&data[..header_end]).ok()?;
+    let start = header_field(header, "StartFragment")?;
+    let end = header_field(header, "EndFragment")?;
+    if start > end {
+        return None;
+    }
+    String::from_utf8(data.get(start..end)?.to_vec()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +451,57 @@ mod tests {
         let png_bytes = dib_to_png(&d).unwrap();
         assert_eq!(png_to_dib(&png_bytes).unwrap(), d);
         assert!(png_to_dib(b"not a png").is_none());
+    }
+
+    #[test]
+    fn html_crosses_through_cf_html_with_utf8_offsets() {
+        let html = "<b>caf\u{e9} \u{1f600}</b>";
+        let data = html_to_cf_html(html);
+        let text = std::str::from_utf8(&data[..data.len() - 1]).unwrap();
+        assert!(text.starts_with("Version:0.9\r\nStartHTML:"));
+        assert_eq!(data.last(), Some(&0));
+        let field = |n: &str| header_field(text, n).unwrap();
+        // The offsets count bytes, not characters.
+        assert_eq!(
+            &data[field("StartFragment")..field("EndFragment")],
+            html.as_bytes()
+        );
+        assert_eq!(field("EndHTML"), data.len() - 1);
+        assert!(data[field("StartHTML")..].starts_with(b"<html>"));
+        assert_eq!(cf_html_to_html(&data).as_deref(), Some(html));
+    }
+
+    #[test]
+    fn a_browsers_cf_html_gives_its_fragment() {
+        let body =
+            "<html><body>\r\n<!--StartFragment--><b>hi</b><!--EndFragment-->\r\n</body></html>";
+        let head = "Version:1.0\r\nStartHTML:0000000097\r\nEndHTML:0000000200\r\nSourceURL:https://x/\r\nStartFragment:0000000130\r\nEndFragment:0000000138\r\n";
+        let mut data = head.as_bytes().to_vec();
+        data.extend_from_slice(body.as_bytes());
+        let start = head.len() + "<html><body>\r\n<!--StartFragment-->".len();
+        let fixed = String::from_utf8(data.clone())
+            .unwrap()
+            .replace("0000000130", &format!("{start:010}"))
+            .replace("0000000138", &format!("{:010}", start + 9));
+        assert_eq!(
+            cf_html_to_html(fixed.as_bytes()).as_deref(),
+            Some("<b>hi</b>")
+        );
+    }
+
+    #[test]
+    fn a_broken_cf_html_gives_none() {
+        assert!(cf_html_to_html(b"").is_none());
+        assert!(cf_html_to_html(b"<b>no header</b>").is_none());
+        let mut data = html_to_cf_html("<i>x</i>");
+        data.truncate(data.len() / 2);
+        assert!(cf_html_to_html(&data).is_none());
+        let reversed = b"StartFragment:0000000009\r\nEndFragment:0000000003\r\n<b>abc</b>";
+        assert!(cf_html_to_html(reversed).is_none());
+        // An offset into the middle of a character.
+        let mut split = html_to_cf_html("\u{e9}");
+        let at = split.windows(2).position(|w| w == [0xC3, 0xA9]).unwrap();
+        split.remove(at);
+        assert!(cf_html_to_html(&split).is_none());
     }
 }

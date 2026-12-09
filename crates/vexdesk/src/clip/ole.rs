@@ -42,7 +42,7 @@ use windows::Win32::UI::Shell::{
 use windows_core::implement;
 
 use super::formats::file_descriptors;
-use super::win::{fetch_paste, CF_DIB, CF_UNICODETEXT};
+use super::win::{fetch_paste, html_format, CF_DIB, CF_UNICODETEXT};
 use super::{FromWin, Kind, Kinds};
 
 /// Join the thread to OLE; false if it cannot, and then no files are put
@@ -149,6 +149,9 @@ impl DataObject {
         if self.kinds.image {
             out.push(format(CF_DIB as u16, TYMED_HGLOBAL.0, -1));
         }
+        if self.kinds.html {
+            out.push(format(html_format() as u16, TYMED_HGLOBAL.0, -1));
+        }
         out
     }
 
@@ -157,6 +160,7 @@ impl DataObject {
         match u32::from(cf) {
             CF_UNICODETEXT if self.kinds.text => Some(Kind::Text),
             CF_DIB if self.kinds.image => Some(Kind::Image),
+            f if self.kinds.html && f == html_format() => Some(Kind::Html),
             _ => None,
         }
     }

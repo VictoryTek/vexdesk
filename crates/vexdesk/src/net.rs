@@ -1528,6 +1528,7 @@ mod tests {
             window.clipboard(FromWin::Local {
                 text: false,
                 image: false,
+                html: false,
                 files: vec![dir.join("a.txt")],
                 seen_server: 0,
             });
@@ -1560,6 +1561,7 @@ mod tests {
             window.clipboard(FromWin::Local {
                 text: false,
                 image: true,
+                html: false,
                 files: vec![],
                 seen_server: 0,
             });
@@ -1581,7 +1583,11 @@ mod tests {
                     item: ClipboardItem::Mime("image/png".into()),
                 })
                 .await;
-            let ToWin::Read { image: true, reply } = window.clipboard_request().await else {
+            let ToWin::Read {
+                kind: Kind::Image,
+                reply,
+            } = window.clipboard_request().await
+            else {
                 panic!("the picture was not read");
             };
             reply.send(Some(b"PNG bytes".to_vec())).unwrap();

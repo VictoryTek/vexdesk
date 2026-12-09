@@ -221,6 +221,7 @@ impl FakeWindow {
         self.clipboard(FromWin::Local {
             text,
             image: false,
+            html: false,
             files: vec![],
             seen_server: 0,
         });
