@@ -270,6 +270,8 @@ pub struct ClipLink {
     pub shown: watch::Receiver<bool>,
     /// The tab's Cancel: stop the pastes in progress.
     pub cancel: UnboundedReceiver<()>,
+    /// Clipboard sharing is on. Off, nothing crosses in either direction.
+    pub share: bool,
 }
 
 /// Run the worker on its own thread. It ends when the connection does, or
@@ -494,17 +496,10 @@ where
         }
         Ok::<(), gliff_transport::Error>(())
     });
-    // Clipboard transfers write through the same channel, in chunks.
-    let (clip_out_tx, mut clip_out_rx) = outbound_channel();
-    let shown = *clip.shown.borrow_and_update();
-    let reporter = ui.clone();
-    let bridge = Bridge::new(
-        Transfers::new(clip_out_tx, Side::Client),
-        clip.win.clone(),
-        shown,
-        move |id, progress| reporter.send(UiEvent::Transfer { id, progress }),
-    );
-    {
+    // Clipboard transfers write through the same channel, in chunks. With
+    // sharing off there is no bridge, so nothing is offered or taken.
+    let bridge = clip.share.then(|| {
+        let (clip_out_tx, mut clip_out_rx) = outbound_channel();
         let out_tx = out_tx.clone();
         tokio::task::spawn_local(async move {
             while let Some((m, payload)) = clip_out_rx.recv().await {
@@ -513,7 +508,15 @@ where
                 }
             }
         });
-    }
+        let shown = *clip.shown.borrow_and_update();
+        let reporter = ui.clone();
+        Bridge::new(
+            Transfers::new(clip_out_tx, Side::Client),
+            clip.win.clone(),
+            shown,
+            move |id, progress| reporter.send(UiEvent::Transfer { id, progress }),
+        )
+    });
     // Nothing is offered at connect, only copies made from now on. The
     // Machine offers its own clipboard at session start, and an offer of
     // ours would cross it: each side would take the other's, and the
@@ -592,21 +595,34 @@ where
             }
             event = clip.events.recv(), if clip_open => {
                 match event {
-                    Some(event) => bridge.on_win(event),
+                    Some(event) => {
+                        if let Some(bridge) = &bridge {
+                            bridge.on_win(event);
+                        }
+                    }
                     None => clip_open = false,
                 }
                 continue;
             }
             changed = clip.shown.changed(), if shown_open => {
                 match changed {
-                    Ok(()) => bridge.set_shown(*clip.shown.borrow_and_update()),
+                    Ok(()) => {
+                        let shown = *clip.shown.borrow_and_update();
+                        if let Some(bridge) = &bridge {
+                            bridge.set_shown(shown);
+                        }
+                    }
                     Err(_) => shown_open = false,
                 }
                 continue;
             }
             cancel = clip.cancel.recv(), if cancel_open => {
                 match cancel {
-                    Some(()) => bridge.cancel_pastes(),
+                    Some(()) => {
+                        if let Some(bridge) = &bridge {
+                            bridge.cancel_pastes();
+                        }
+                    }
                     None => cancel_open = false,
                 }
                 continue;
@@ -780,10 +796,12 @@ where
                         }
                         _ => Bytes::new(),
                     };
-                    // A tab switch still waiting its turn above counts
-                    // first, so a Machine just left takes nothing.
-                    bridge.set_shown(*clip.shown.borrow());
-                    bridge.on_peer(clip_msg, payload);
+                    if let Some(bridge) = &bridge {
+                        // A tab switch still waiting its turn above counts
+                        // first, so a Machine just left takes nothing.
+                        bridge.set_shown(*clip.shown.borrow());
+                        bridge.on_peer(clip_msg, payload);
+                    }
                 }
             }
         }
@@ -1372,6 +1390,51 @@ mod tests {
                 window.set_shown(true);
                 assert!(matches!(window.clipboard_request().await, ToWin::Resync));
             }
+
+            server.drop_stream();
+            fake::ended(task).await.expect("ends cleanly");
+        });
+    }
+
+    #[test]
+    fn with_sharing_off_neither_sides_copy_crosses() {
+        run_local(async {
+            let (mut server, mut window, task) = fake::start_with(US, false);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server.accept(320, 240).await;
+            assert!(matches!(window.event().await, UiEvent::Connected { .. }));
+
+            // A copy on Windows, then the tab left and shown again.
+            window.copy(true);
+            assert!(server.hears_nothing().await);
+            window.set_shown(false);
+            assert!(server.hears_nothing().await);
+            window.set_shown(true);
+            assert!(server.hears_nothing().await);
+
+            // The Machine's copy, and a chunk nobody asked for, whose bytes
+            // must still be read off the stream.
+            server
+                .send(ServerMsg::ClipboardOffer {
+                    serial: 1,
+                    mime_types: vec!["text/plain".into()],
+                    files: vec![],
+                    seen_server: None,
+                })
+                .await;
+            let data = ServerMsg::ClipboardData {
+                id: 1,
+                offset: 0,
+                data_len: 3,
+                done: true,
+            };
+            server.send_with_payloads(data, &[b"abc"]).await;
+
+            // The Pong shows both were taken.
+            server.send(ServerMsg::Ping { t: 1 }).await;
+            assert!(matches!(server.recv().await, ClientMsg::Pong { t: 1 }));
+            assert!(server.hears_nothing().await);
+            assert!(window.clipboard_untouched());
 
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");
