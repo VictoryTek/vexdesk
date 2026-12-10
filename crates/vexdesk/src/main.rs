@@ -1432,13 +1432,37 @@ impl App {
 /// The screen to name to the server: the saved one, unless a `--server-arg`
 /// already says which screen to serve.
 fn asked_screen<'a>(base: &[String], saved: Option<&'a str>) -> Option<&'a str> {
-    // ssh joins the arguments with spaces and the remote shell splits them
-    // again, dropping quotes: one argument may hold flag and name.
-    let said = base.iter().flat_map(|a| a.split_whitespace()).any(|a| {
-        let a = a.replace(['"', '\''], "");
-        a == "--headless" || a == "--output" || a.starts_with("--output=")
-    });
+    let said = remote_words(base)
+        .iter()
+        .any(|a| a == "--headless" || a == "--output" || a.starts_with("--output="));
     saved.filter(|name| !said && net::is_screen_name(name))
+}
+
+/// The words gliff-server gets for `args`: ssh joins them with spaces, and
+/// the remote shell splits the line again, taking out quotes and backslashes.
+fn remote_words(args: &[String]) -> Vec<String> {
+    let line = args.join(" ");
+    let mut chars = line.chars();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => word.extend(chars.next()),
+            // Inside double quotes a backslash escapes only these.
+            (Some('"'), '\\') => match chars.next() {
+                Some(next @ ('"' | '\\' | '$' | '`')) => word.push(next),
+                next => word.extend([Some('\\'), next].into_iter().flatten()),
+            },
+            (None, c) if c.is_whitespace() => words.push(std::mem::take(&mut word)),
+            (_, c) => word.push(c),
+        }
+    }
+    words.push(word);
+    words.retain(|w| !w.is_empty());
+    words
 }
 
 /// gliff-server's arguments: the command line's, and `--output` for `screen`.
@@ -1556,10 +1580,15 @@ mod tests {
             vec!["--output", "DP-1"],
             vec!["--output DP-1"],
             vec!["\"--output=DP-1\""],
+            vec!["--out\\put=DP-1"],
+            vec!["--out''put", "DP-1"],
         ] {
             let said: Vec<String> = said.into_iter().map(str::to_owned).collect();
             assert_eq!(args(&said, Some("DP-2")), said);
         }
+        // Words that only mention it are not that choice.
+        let quoted = ["--instance='a --headless b'".to_owned()];
+        assert_eq!(args(&quoted, Some("DP-2")).len(), 3);
         // A hand edit that is no screen name stays off ssh's command line.
         assert_eq!(args(&[], Some("DP-2; reboot")), Vec::<String>::new());
     }
