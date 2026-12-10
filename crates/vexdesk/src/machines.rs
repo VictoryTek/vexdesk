@@ -4,15 +4,16 @@
 //!
 //! The config is `%APPDATA%\VexDesk\config.toml`, in the Linux Viewer's
 //! format (`machines`, `open`, `shown`), plus `clipboard`: `false` turns
-//! clipboard sharing off, like `--no-clipboard`. ssh passwords are kept
-//! here in memory only, never in the file.
+//! clipboard sharing off, like `--no-clipboard`, and `[screens]`: the
+//! screen each Machine is to show, set from its tab's menu. ssh passwords
+//! are kept here in memory only, never in the file.
 //!
 //! A connection that drops (or never comes up) is tried again, as in the
 //! Linux Viewer, to bring the Session back:
 //! up to [`RETRY_LIMIT`] times, [`RETRY_DELAY`] apart. An incompatible
 //! server is not tried again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,7 +26,8 @@ pub fn config_in(app_data: Option<OsString>) -> Option<PathBuf> {
     Some(base.join("VexDesk").join("config.toml"))
 }
 
-/// The config file's contents: the Linux Viewer's keys, and `clipboard`.
+/// The config file's contents: the Linux Viewer's keys, `clipboard` and
+/// `screens`.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct Config {
     /// Every Machine connected to, in the order first connected.
@@ -40,6 +42,10 @@ struct Config {
     /// Set by hand: `false` turns clipboard sharing off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clipboard: Option<bool>,
+    /// The screen to mirror, per Machine; one with no entry shows the
+    /// host's default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    screens: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -91,6 +97,28 @@ pub const RETRY_LIMIT: u32 = 5;
 /// The wait before each try, as in the Linux Viewer.
 pub const RETRY_DELAY: Duration = Duration::from_millis(1500);
 
+/// One of a Machine's screens, as its server lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a tab's screen menu offers.
+pub struct ScreenMenu {
+    pub rows: Vec<ScreenRow>,
+    /// The host's screens are known: it has connected this run.
+    pub listed: bool,
+}
+
+pub struct ScreenRow {
+    pub label: String,
+    /// The screen this row picks; `None` is the host's default.
+    pub screen: Option<String>,
+    pub chosen: bool,
+}
+
 /// Where a Machine's Session stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -132,6 +160,11 @@ pub struct Machines {
     passwords: HashMap<String, String>,
     /// When each reconnecting Machine is tried again.
     retry_at: HashMap<String, Instant>,
+    /// Each Machine's screens, as it listed them this run.
+    screens: HashMap<String, Vec<Screen>>,
+    /// The line saying a Machine's saved screen was gone, until another is
+    /// chosen or its Session is stopped.
+    gone: HashMap<String, String>,
 }
 
 impl Machines {
@@ -151,6 +184,8 @@ impl Machines {
             shown: None,
             passwords: HashMap::new(),
             retry_at: HashMap::new(),
+            screens: HashMap::new(),
+            gone: HashMap::new(),
         }
     }
 
@@ -236,6 +271,7 @@ impl Machines {
         *status = Status::Stopped;
         self.passwords.remove(machine);
         self.retry_at.remove(machine);
+        self.gone.remove(machine);
         if self.config.open.iter().any(|m| m == machine) {
             self.config.open.retain(|m| m != machine);
             self.save();
@@ -256,6 +292,9 @@ impl Machines {
         }
         self.tabs.remove(at);
         self.passwords.remove(machine);
+        self.screens.remove(machine);
+        self.gone.remove(machine);
+        self.config.screens.remove(machine);
         self.config.machines.retain(|m| m != machine);
         self.config.open.retain(|m| m != machine);
         if self.config.shown.as_deref() == Some(machine) {
@@ -413,6 +452,90 @@ impl Machines {
     pub fn set_password(&mut self, machine: &str, password: String) {
         if self.status(machine).is_some() {
             self.passwords.insert(machine.to_owned(), password);
+        }
+    }
+
+    /// The screen saved for `machine`; `None` is the host's default.
+    pub fn screen(&self, machine: &str) -> Option<&str> {
+        self.config.screens.get(machine).map(String::as_str)
+    }
+
+    /// Save the screen `machine` is to show. True when that is a change and
+    /// its Session runs, so it has to start again to show it.
+    pub fn choose_screen(&mut self, machine: &str, screen: Option<String>) -> bool {
+        let Some(status) = self.status(machine) else {
+            return false;
+        };
+        if self.screen(machine) == screen.as_deref() {
+            return false;
+        }
+        let running = status.running();
+        self.gone.remove(machine);
+        match screen {
+            Some(screen) => self.config.screens.insert(machine.to_owned(), screen),
+            None => self.config.screens.remove(machine),
+        };
+        self.save();
+        running
+    }
+
+    /// Connect `machine`'s running Session again at once: it stays open, and
+    /// its retries are counted anew.
+    pub fn restart(&mut self, machine: &str) {
+        let Some((_, status)) = self.tabs.iter_mut().find(|(m, _)| m == machine) else {
+            return;
+        };
+        if status.running() {
+            *status = Status::Connecting;
+            self.retry_at.remove(machine);
+        }
+    }
+
+    /// `machine`'s server has no screen by the saved name: forget it and
+    /// connect again, on the default.
+    pub fn screen_gone(&mut self, machine: &str) {
+        if let Some(name) = self.config.screens.remove(machine) {
+            self.save();
+            let line = format!("Screen {name} is gone; showing the default screen.");
+            tracing::warn!(machine, "{line}");
+            self.gone.insert(machine.to_owned(), line);
+        }
+        self.restart(machine);
+    }
+
+    /// The line to show for a saved screen that was gone.
+    pub fn gone_notice(&self, machine: &str) -> Option<&str> {
+        self.gone.get(machine).map(String::as_str)
+    }
+
+    /// Keep the screens `machine`'s server listed.
+    pub fn set_screens(&mut self, machine: &str, screens: Vec<Screen>) {
+        if self.status(machine).is_some() {
+            self.screens.insert(machine.to_owned(), screens);
+        }
+    }
+
+    pub fn screen_menu(&self, machine: &str) -> ScreenMenu {
+        let saved = self.screen(machine);
+        let listed = self.screens.get(machine).map_or(&[][..], Vec::as_slice);
+        let row = |label: String, screen: Option<&str>| ScreenRow {
+            label,
+            screen: screen.map(str::to_owned),
+            chosen: screen == saved,
+        };
+        let mut rows = vec![row("Default".into(), None)];
+        rows.extend(listed.iter().map(|s| {
+            row(
+                format!("{}  {}×{}", s.name, s.width, s.height),
+                Some(&s.name),
+            )
+        }));
+        if let Some(name) = saved.filter(|name| listed.iter().all(|s| s.name != *name)) {
+            rows.push(row(name.to_owned(), Some(name)));
+        }
+        ScreenMenu {
+            rows,
+            listed: !listed.is_empty(),
         }
     }
 
@@ -1000,5 +1123,138 @@ mod tests {
         std::fs::create_dir_all(&file.0).unwrap();
         let m = Machines::load(file.path());
         assert!(tabs(&m).is_empty());
+    }
+
+    fn screen(name: &str, width: u32, height: u32) -> Screen {
+        Screen {
+            name: name.into(),
+            width,
+            height,
+        }
+    }
+
+    fn rows(m: &Machines, machine: &str) -> Vec<(String, bool)> {
+        m.screen_menu(machine)
+            .rows
+            .into_iter()
+            .map(|r| (r.label, r.chosen))
+            .collect()
+    }
+
+    #[test]
+    fn a_chosen_screen_is_saved_per_machine_until_default_is_chosen() {
+        let file = TempConfig::new("screen");
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        m.set_status("ana@box", Status::Connected);
+        m.connect("bo@box");
+        // A running Session has to start again; the same pick does not.
+        assert!(m.choose_screen("ana@box", Some("HDMI-A-1".into())));
+        assert!(!m.choose_screen("ana@box", Some("HDMI-A-1".into())));
+
+        let mut m = Machines::load(file.path());
+        assert_eq!(m.screen("ana@box"), Some("HDMI-A-1"));
+        assert_eq!(m.screen("bo@box"), None);
+        // Nothing runs after a load, so nothing starts again.
+        assert!(!m.choose_screen("ana@box", None));
+        assert_eq!(Machines::load(file.path()).screen("ana@box"), None);
+        assert!(!file.text().contains("screens"));
+    }
+
+    #[test]
+    fn a_screen_written_by_hand_is_read_and_kept() {
+        let file = TempConfig::new("screen-hand");
+        write_config(
+            &file,
+            "machines = [\"ana@box\"]\n[screens]\n\"ana@box\" = \"DP-2\"\n",
+        );
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        m.set_status("ana@box", Status::Connected);
+        assert_eq!(Machines::load(file.path()).screen("ana@box"), Some("DP-2"));
+    }
+
+    #[test]
+    fn forgetting_a_machine_forgets_its_screen() {
+        let file = TempConfig::new("screen-forget");
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        m.choose_screen("ana@box", Some("DP-2".into()));
+        m.stop("ana@box");
+        assert!(m.forget("ana@box"));
+        assert_eq!(Machines::load(file.path()).screen("ana@box"), None);
+    }
+
+    #[test]
+    fn a_restart_connects_again_at_once_and_stays_open() {
+        let mut m = Machines::load(None);
+        m.connect("ana@box");
+        m.dropped("ana@box", "gone".into(), Instant::now());
+        m.restart("ana@box");
+        assert_eq!(m.status("ana@box"), Some(&Status::Connecting));
+        assert_eq!(m.next_retry(), None);
+        // A Session that does not run is left alone.
+        m.stop("ana@box");
+        m.restart("ana@box");
+        assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
+    }
+
+    #[test]
+    fn a_screen_that_is_gone_falls_back_and_says_so_until_a_new_pick() {
+        let file = TempConfig::new("screen-gone");
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        m.choose_screen("ana@box", Some("DP-2".into()));
+        m.screen_gone("ana@box");
+        assert_eq!(m.screen("ana@box"), None);
+        assert_eq!(m.status("ana@box"), Some(&Status::Connecting));
+        assert_eq!(Machines::load(file.path()).screen("ana@box"), None);
+        // The line outlasts a drop of the Session that replaced it.
+        m.dropped("ana@box", "gone".into(), Instant::now());
+        assert_eq!(
+            m.gone_notice("ana@box"),
+            Some("Screen DP-2 is gone; showing the default screen.")
+        );
+        m.choose_screen("ana@box", Some("DP-1".into()));
+        assert_eq!(m.gone_notice("ana@box"), None);
+    }
+
+    #[test]
+    fn the_menu_offers_default_and_the_hosts_screens() {
+        let mut m = Machines::load(None);
+        m.connect("ana@box");
+        // Not listed yet: only Default.
+        assert_eq!(rows(&m, "ana@box"), [("Default".to_owned(), true)]);
+        assert!(!m.screen_menu("ana@box").listed);
+
+        m.set_screens(
+            "ana@box",
+            vec![screen("DP-1", 2560, 1440), screen("HDMI-A-1", 1920, 1080)],
+        );
+        m.choose_screen("ana@box", Some("HDMI-A-1".into()));
+        assert!(m.screen_menu("ana@box").listed);
+        assert_eq!(
+            rows(&m, "ana@box"),
+            [
+                ("Default".to_owned(), false),
+                ("DP-1  2560×1440".to_owned(), false),
+                ("HDMI-A-1  1920×1080".to_owned(), true),
+            ]
+        );
+        assert_eq!(
+            m.screen_menu("ana@box").rows[2].screen.as_deref(),
+            Some("HDMI-A-1")
+        );
+    }
+
+    #[test]
+    fn a_saved_screen_not_listed_still_shows_as_the_choice() {
+        let mut m = Machines::load(None);
+        m.connect("ana@box");
+        m.choose_screen("ana@box", Some("DP-2".into()));
+        assert_eq!(
+            rows(&m, "ana@box"),
+            [("Default".to_owned(), false), ("DP-2".to_owned(), true)]
+        );
     }
 }

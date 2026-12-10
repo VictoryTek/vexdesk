@@ -25,7 +25,7 @@ A **Session** that shows one of the **Machine**'s real screens, named or the def
 _Avoid_: Monitor mode
 
 **Private screen**:
-A **Session** that shows an extra screen created on the **Machine** to match the **Viewer**'s window, which no one at the **Machine** sees. Only the Linux **Viewer** offers it (`--headless`); `vexdesk` always shows the default **Mirror**.
+A **Session** that shows an extra screen created on the **Machine** to match the **Viewer**'s window, which no one at the **Machine** sees. Only the Linux **Viewer** offers it (`--headless`); `vexdesk` shows a **Mirror** only, of the default screen or of one picked from the **Machine**'s tab.
 _Avoid_: Headless (except as the server flag `--headless`), virtual monitor
 
 ### Fork upkeep
