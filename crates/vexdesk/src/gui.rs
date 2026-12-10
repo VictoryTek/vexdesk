@@ -52,8 +52,8 @@ pub struct Scene<'a> {
 
 pub enum Body<'a> {
     /// The shown Machine's picture, filling this part of the window (window
-    /// pixels).
-    Picture(Fit),
+    /// pixels), and the size of the remote's view.
+    Picture(Fit, (u32, u32)),
     /// A line for the user: connecting, or why the connection failed.
     Message(&'a str),
     /// ssh's question (a password), with what is typed so far.
@@ -159,7 +159,9 @@ fn hint_opacity(left: Duration) -> f32 {
 /// The texture the remote picture is uploaded into.
 struct Video {
     texture: wgpu::Texture,
-    id: egui::TextureId,
+    /// `texture` sampled smoothly, and nearest for a whole-number zoom.
+    smooth: egui::TextureId,
+    sharp: egui::TextureId,
 }
 
 impl Gui {
@@ -278,16 +280,21 @@ impl Gui {
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut renderer = rs.renderer.write();
-            let filter = wgpu::FilterMode::Linear;
-            let id = match self.video.remove(machine) {
-                Some(old) => {
-                    renderer
-                        .update_egui_texture_from_wgpu_texture(&rs.device, &view, filter, old.id);
-                    old.id
+            // One id for each way of sampling; `paint` picks by the zoom.
+            let old = self.video.remove(machine);
+            let mut register = |filter, old: Option<egui::TextureId>| match old {
+                Some(id) => {
+                    renderer.update_egui_texture_from_wgpu_texture(&rs.device, &view, filter, id);
+                    id
                 }
                 None => renderer.register_native_texture(&rs.device, &view, filter),
             };
-            self.video.insert(machine.to_owned(), Video { texture, id });
+            let video = Video {
+                smooth: register(wgpu::FilterMode::Linear, old.as_ref().map(|v| v.smooth)),
+                sharp: register(wgpu::FilterMode::Nearest, old.as_ref().map(|v| v.sharp)),
+                texture,
+            };
+            self.video.insert(machine.to_owned(), video);
         }
         let Some(video) = self.video.get(machine) else {
             return;
@@ -337,7 +344,9 @@ impl Gui {
     /// Drop `machine`'s picture, when the session that sent it is over.
     pub fn clear_picture(&mut self, machine: &str) {
         if let (Some(video), Some(rs)) = (self.video.remove(machine), self.painter.render_state()) {
-            rs.renderer.write().free_texture(&video.id);
+            let mut renderer = rs.renderer.write();
+            renderer.free_texture(&video.smooth);
+            renderer.free_texture(&video.sharp);
         }
     }
 
@@ -350,7 +359,7 @@ impl Gui {
         self.state
             .set_clipboard_shortcuts(self.typing || matches!(scene.body, Body::Password { .. }));
         let input = self.state.take_egui_input(window);
-        let video = scene.shown.and_then(|m| self.video.get(m)).map(|v| v.id);
+        let video = scene.shown.and_then(|m| self.video.get(m));
         let address = &mut self.address;
         let stats_on = &mut self.show_stats;
         let full = scene.fullscreen;
@@ -388,11 +397,17 @@ impl Gui {
             // Where the hint goes: over the picture, or the message in its
             // place, as on Linux.
             let hint_area = match &mut scene.body {
-                Body::Picture(fit) => {
+                Body::Picture(fit, view) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
                     let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-                        if let Some(id) = video {
+                        if let Some(video) = video {
                             let fit = view::snap(fit);
+                            let stream = (video.texture.width(), video.texture.height());
+                            let id = if view::sharp(&fit, stream, *view) {
+                                video.sharp
+                            } else {
+                                video.smooth
+                            };
                             let ppp = f64::from(ui.ctx().pixels_per_point());
                             let rect = Rect::from_min_size(
                                 Pos2::new((fit.x / ppp) as f32, (fit.y / ppp) as f32),

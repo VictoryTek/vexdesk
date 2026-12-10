@@ -792,6 +792,10 @@ impl App {
 
     fn redraw(&mut self) {
         let fit = self.fit();
+        let view = self
+            .shown_session()
+            .and_then(|s| s.geometry)
+            .map(|g| g.view);
         let fullscreen = self.fullscreen();
         // The shown Session's stats line, with the size of its picture.
         let stats = self.shown_session().map(|s| match &s.stats {
@@ -831,8 +835,8 @@ impl App {
             (None, Some(Status::Stopped)) => {
                 Body::Message("Not connected. Click the tab to connect.")
             }
-            (None, Some(Status::Connecting | Status::Connected)) => match fit {
-                Some(fit) => Body::Picture(fit),
+            (None, Some(Status::Connecting | Status::Connected)) => match fit.zip(view) {
+                Some((fit, view)) => Body::Picture(fit, view),
                 None => {
                     connecting = format!("Connecting to {}…", shown.unwrap_or_default());
                     Body::Message(&connecting)
