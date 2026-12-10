@@ -1432,11 +1432,12 @@ impl App {
 /// The screen to name to the server: the saved one, unless a `--server-arg`
 /// already says which screen to serve.
 fn asked_screen<'a>(base: &[String], saved: Option<&'a str>) -> Option<&'a str> {
-    // ssh joins the arguments with spaces, so one may hold flag and name.
-    let said = base
-        .iter()
-        .flat_map(|a| a.split_whitespace())
-        .any(|a| a == "--headless" || a == "--output" || a.starts_with("--output="));
+    // ssh joins the arguments with spaces and the remote shell splits them
+    // again, dropping quotes: one argument may hold flag and name.
+    let said = base.iter().flat_map(|a| a.split_whitespace()).any(|a| {
+        let a = a.replace(['"', '\''], "");
+        a == "--headless" || a == "--output" || a.starts_with("--output=")
+    });
     saved.filter(|name| !said && net::is_screen_name(name))
 }
 
@@ -1554,6 +1555,7 @@ mod tests {
             vec!["--output=DP-1"],
             vec!["--output", "DP-1"],
             vec!["--output DP-1"],
+            vec!["\"--output=DP-1\""],
         ] {
             let said: Vec<String> = said.into_iter().map(str::to_owned).collect();
             assert_eq!(args(&said, Some("DP-2")), said);
