@@ -74,7 +74,7 @@ pub struct Monitor {
     /// name that a removed virtual monitor had and a new one takes over
     /// (`Meta-0`) still tells them apart.
     pub serial: String,
-    /// Size of the current mode.
+    /// Size of the current mode, before `transform`.
     pub width: u32,
     pub height: u32,
     pub refresh_hz: f64,
@@ -83,6 +83,23 @@ pub struct Monitor {
     pub x: i32,
     pub y: i32,
     pub primary: bool,
+    /// The logical monitor's rotation, numbered as `wl_output` transforms:
+    /// odd values swap width and height. The screencast is already turned.
+    pub transform: u32,
+}
+
+impl Monitor {
+    /// The size the pointer works in: rotated, then divided by the scale.
+    pub fn logical_size(&self) -> (u32, u32) {
+        let (w, h) = if self.transform & 1 != 0 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        let scale = self.scale.max(0.5);
+        let side = |v: u32| (f64::from(v) / scale).round().max(1.0) as u32;
+        (side(w), side(h))
+    }
 }
 
 type Mode = (
@@ -121,7 +138,7 @@ pub fn monitors(conn: &Connection) -> Result<Vec<Monitor>> {
 
 fn build_monitors(mons: &[Mon], logical: &[Logical]) -> Vec<Monitor> {
     let mut out = Vec::new();
-    for (x, y, scale, _transform, primary, members, _) in logical {
+    for (x, y, scale, transform, primary, members, _) in logical {
         for (connector, ..) in members {
             let Some(((_, _, _, serial), modes, _)) = mons.iter().find(|m| &m.0 .0 == connector)
             else {
@@ -145,6 +162,7 @@ fn build_monitors(mons: &[Mon], logical: &[Logical]) -> Vec<Monitor> {
                 x: *x,
                 y: *y,
                 primary: *primary,
+                transform: *transform,
             });
         }
     }
@@ -410,5 +428,16 @@ mod tests {
         // DP-1 has no current mode; DP-2 is off (no logical monitor).
         let l = vec![logical(0, true, "DP-1")];
         assert!(build_monitors(&mons, &l).is_empty());
+    }
+
+    #[test]
+    fn a_rotated_logical_monitor_keeps_its_transform_and_turns_its_size() {
+        let mons = vec![mon("DP-1", vec![mode(3840, 2160, true)])];
+        let mut l = logical(0, true, "DP-1");
+        l.3 = 1; // 90 degrees
+        let m = build_monitors(&mons, &[l]);
+        // The mode stays unrotated, as Mutter reports it.
+        assert_eq!((m[0].width, m[0].height, m[0].transform), (3840, 2160, 1));
+        assert_eq!(m[0].logical_size(), (1080, 1920));
     }
 }
