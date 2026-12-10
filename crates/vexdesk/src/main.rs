@@ -1416,9 +1416,10 @@ impl App {
 
 /// The pixels right and down, and any whole wheel notches, that `delta`
 /// scrolls. winit counts content moving right and down (a wheel tilted left,
-/// or up) as positive; the protocol, like GTK, the opposite. A precision touchpad and a
-/// high-resolution wheel send parts of a notch, which Windows does not tell
-/// from a wheel, so only whole notches are sent, keeping the rest in `rest`.
+/// or rolled up) as positive; the protocol, like GTK, the opposite. A
+/// precision touchpad and a high-resolution wheel send parts of a notch,
+/// which Windows does not tell from a wheel, so only whole notches are sent,
+/// keeping the rest in `rest`.
 fn travel(rest: &mut (i32, i32), delta: MouseScrollDelta) -> (f64, f64, Option<(i32, i32)>) {
     match delta {
         MouseScrollDelta::LineDelta(x, y) => {
