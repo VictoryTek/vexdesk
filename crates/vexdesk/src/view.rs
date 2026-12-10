@@ -55,6 +55,15 @@ pub fn snap(fit: &Fit) -> Fit {
     }
 }
 
+/// Whether `fit`, already snapped, shows each picture pixel as a square of
+/// whole window pixels, two or more a side: sampled nearest, text then stays
+/// crisp. Any other size needs smooth sampling.
+pub fn sharp(fit: &Fit, view: (u32, u32)) -> bool {
+    let (vw, vh) = (f64::from(view.0), f64::from(view.1));
+    let zoom = (fit.w / vw).round();
+    zoom >= 2.0 && fit.w == zoom * vw && fit.h == zoom * vh
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +136,37 @@ mod tests {
         });
         // The edges go to the nearest pixel: 10..110 and 1..51.
         assert_eq!((s.x, s.y, s.w, s.h), (10.0, 1.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn only_a_whole_number_zoom_is_sharp() {
+        let at = |area| sharp(&snap(&fit((1920, 1080), area).unwrap()), (1920, 1080));
+        assert!(at((3840, 2160)));
+        assert!(at((5760, 3240)));
+        // Bars at the sides, half a pixel in, leave the zoom exact.
+        assert!(at((3841, 2160)));
+        // Its own size needs no help.
+        assert!(!at((1920, 1080)));
+        assert!(!at((2880, 1620)));
+        assert!(!at((3839, 2160)));
+        assert!(!at((960, 540)));
+    }
+
+    #[test]
+    fn both_sides_have_to_be_the_same_whole_number_of_pictures() {
+        let of = |w, h| {
+            sharp(
+                &Fit {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h,
+                },
+                (1920, 1080),
+            )
+        };
+        assert!(!of(3840.0, 2159.0));
+        assert!(!of(3841.0, 2160.0));
+        assert!(!of(5760.0, 2160.0));
     }
 }
