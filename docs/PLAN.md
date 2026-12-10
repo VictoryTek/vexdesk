@@ -120,7 +120,7 @@ Upstream files edited so far:
 |---|---|---|
 | `crates/gliff-server/src/session.rs` | calls go through the `Backend` trait | the seam (M2); the one large edit |
 | `crates/gliff-server/src/session.rs` | a four-line `let cfg = Config { capture: backend.forced_capture_mode()..., ..cfg }` after the backend is found (approved 2026-11-18, additive only) | GNOME's backend can force a capture mode (`forced_capture_mode`); it did until dmabuf capture existed (M3 step 2b, part 2) and now returns none, so the lines stay but do nothing |
-| `crates/gliff-server/src/session.rs` | `HelloAck.outputs` is built by `backend::hello_outputs` from every screen, not the served one alone (approved 2026-12-10, #100; no wire change) | `vexdesk` offers the host's screens to mirror |
+| `crates/gliff-server/src/session.rs` | `HelloAck.outputs` is built by `backend::hello_outputs` from every screen, not the served one alone, and `--output NAME` no longer matches a disabled screen (approved 2026-12-10, #100; no wire change) | `vexdesk` offers the host's screens to mirror |
 | `crates/gliff-server/src/clipboard.rs` | `Box<dyn ClipboardControl>` instead of `Clipboard` | the seam (M2) |
 | `crates/gliff-server/src/main.rs` | two `mod` lines | register our new modules |
 | `Cargo.toml`, `crates/gliff-server/Cargo.toml` | member, dependency lines (one member line per new crate: `gliff-backend`, `gnome-ipc`, `gnome-capture`, `gnome-input`, `gnome-clipboard`, `gnome-backend`; the `gnome-backend` dependency line in `gliff-server`) | register our new crates |

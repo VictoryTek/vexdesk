@@ -1727,7 +1727,7 @@ fn setup_output(
         let m = if name == "auto" {
             main_monitor(&mons)
         } else {
-            mons.iter().find(|m| &m.name == name)
+            mons.iter().find(|m| &m.name == name && !m.disabled)
         }
         .with_context(|| format!("no output {name}"))?;
         return Ok(SessionOutput {
