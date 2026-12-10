@@ -156,45 +156,77 @@ fn code_point(c: char) -> String {
     }
 }
 
-/// The keysym name for what a key types.
-pub(super) fn keysym(typed: &Typed) -> String {
+/// The keysym name for what a key types, or `None` for what no keysym holds:
+/// a ligature, or a dead key XKB has no name for.
+pub(super) fn keysym(typed: &Typed) -> Option<String> {
     match typed {
-        Typed::Nothing => "VoidSymbol".to_owned(),
-        Typed::Dead(accent) => {
-            dead_name(*accent).map_or_else(|| code_point(*accent), str::to_owned)
-        }
+        Typed::Nothing => Some("VoidSymbol".to_owned()),
+        Typed::Dead(accent) => dead_name(*accent).map(str::to_owned),
         Typed::Text(text) => {
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
-                (Some(c), None) => code_point(c),
-                // Arabic's one ligature has a character of its own; a keysym
-                // holds no other.
-                _ if text == "\u{644}\u{627}" => code_point('\u{FEFB}'),
-                _ => "VoidSymbol".to_owned(),
+                (Some(c), None) => Some(code_point(c)),
+                _ => None,
             }
         }
     }
 }
 
-/// The key type: how many levels, and which of them Caps Lock shifts.
-fn key_type(typed: &[Typed; STATES], altgr: bool) -> &'static str {
+/// The name of our key type with this many levels, where Caps Lock acts as
+/// Shift on the plain pair (`low`) and on the AltGr pair (`high`).
+fn type_name(levels: u8, low: bool, high: bool) -> String {
+    format!("VEXDESK_{levels}_{}{}", u8::from(low), u8::from(high))
+}
+
+/// Our key types. XKB's own leave Caps Lock to the client, which then
+/// capitalizes (µ to Μ); these take it, and give the level Windows does.
+fn type_section(levels: u8) -> String {
+    let mut types = "\t\tvirtual_modifiers LevelThree;\n".to_owned();
+    for (low, high) in [(false, false), (true, false), (false, true), (true, true)] {
+        if levels == 2 && high {
+            continue;
+        }
+        let (name, level3) = (type_name(levels, low, high), levels == 4);
+        let mods = if level3 { "+LevelThree" } else { "" };
+        types.push_str(&format!(
+            "\t\ttype \"{name}\" {{\n\t\t\tmodifiers = Shift+Lock{mods};\n"
+        ));
+        for state in 1..2 * levels {
+            let (shift, lock, altgr) = (state & 1 != 0, state & 2 != 0, state & 4 != 0);
+            let shifted = shift ^ (lock && if altgr { high } else { low });
+            let held: Vec<&str> = [(shift, "Shift"), (lock, "Lock"), (altgr, "LevelThree")]
+                .into_iter()
+                .filter_map(|(on, name)| on.then_some(name))
+                .collect();
+            let level = 1 + u8::from(shifted) + 2 * u8::from(altgr);
+            types.push_str(&format!("\t\t\tmap[{}] = {level};\n", held.join("+")));
+        }
+        types.push_str("\t\t};\n");
+    }
+    types
+}
+
+/// The type of a key, by what Windows types on it with Caps Lock.
+fn key_type(typed: &[Typed; STATES], levels: u8) -> String {
     let shifted_by_caps = |plain: usize, shift: usize, caps: usize| {
         typed[plain] != typed[shift] && typed[caps] == typed[shift]
     };
     let low = shifted_by_caps(PLAIN, SHIFT, CAPS);
-    let high = shifted_by_caps(ALTGR, SHIFT_ALTGR, CAPS_ALTGR);
-    match (altgr, low, high) {
-        (false, false, _) => "TWO_LEVEL",
-        (false, true, _) => "ALPHABETIC",
-        (true, false, _) => "FOUR_LEVEL",
-        (true, true, false) => "FOUR_LEVEL_SEMIALPHABETIC",
-        (true, true, true) => "FOUR_LEVEL_ALPHABETIC",
-    }
+    let high = levels == 4 && shifted_by_caps(ALTGR, SHIFT_ALTGR, CAPS_ALTGR);
+    type_name(levels, low, high)
+}
+
+/// A keymap written out from a [`Dump`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generated {
+    pub text: String,
+    /// Whether it types everything the layout does.
+    pub complete: bool,
 }
 
 /// The keymap text for `dump`, or `None` if it is no usable layout. Keys that
 /// do not type (Enter, F1) are the server's US ones.
-pub fn generate(dump: &Dump) -> Option<String> {
+pub fn generate(dump: &Dump) -> Option<Generated> {
     let types = |key: &&Key| key.typed.iter().any(|t| *t != Typed::Nothing);
     if dump.keys.iter().filter(types).count() < FEWEST_KEYS {
         return None;
@@ -205,6 +237,7 @@ pub fn generate(dump: &Dump) -> Option<String> {
         .any(|k| k.typed[ALTGR] != Typed::Nothing || k.typed[SHIFT_ALTGR] != Typed::Nothing);
     let levels = if altgr { 4 } else { 2 };
     let mut symbols = String::new();
+    let mut complete = true;
     for key in &dump.keys {
         let Some((_, name)) = NAMES.iter().find(|(evdev, _)| *evdev == key.evdev) else {
             continue;
@@ -214,10 +247,18 @@ pub fn generate(dump: &Dump) -> Option<String> {
             if key.typed[PLAIN] != Typed::Text(",".to_owned()) {
                 continue;
             }
-            ("KEYPAD", "KP_Delete, KP_Separator".to_owned())
+            ("KEYPAD".to_owned(), "KP_Delete, KP_Separator".to_owned())
         } else {
-            let syms: Vec<String> = key.typed[..levels].iter().map(keysym).collect();
-            (key_type(&key.typed, altgr), syms.join(", "))
+            let syms: Vec<String> = key.typed[..usize::from(levels)]
+                .iter()
+                .map(|typed| {
+                    keysym(typed).unwrap_or_else(|| {
+                        complete = false;
+                        "VoidSymbol".to_owned()
+                    })
+                })
+                .collect();
+            (key_type(&key.typed, levels), syms.join(", "))
         };
         symbols.push_str(&format!(
             "\t\treplace key <{name}> {{ type[Group1]=\"{kind}\", symbols[Group1]=[ {syms} ] }};\n"
@@ -228,10 +269,14 @@ pub fn generate(dump: &Dump) -> Option<String> {
     } else {
         ""
     };
-    Some(format!(
+    let key_types = type_section(levels);
+    let text = format!(
         "xkb_keymap {{\n\
          \txkb_keycodes {{ include \"evdev+aliases(qwerty)\" }};\n\
-         \txkb_types {{ include \"complete\" }};\n\
+         \txkb_types {{\n\
+         \t\tinclude \"complete\"\n\
+         {key_types}\
+         \t}};\n\
          \txkb_compat {{ include \"complete\" }};\n\
          \txkb_symbols {{\n\
          \t\tinclude \"pc+us+inet(evdev)\"\n\
@@ -239,7 +284,8 @@ pub fn generate(dump: &Dump) -> Option<String> {
          {symbols}\
          \t}};\n\
          }};\n"
-    ))
+    );
+    Some(Generated { text, complete })
 }
 
 #[cfg(test)]

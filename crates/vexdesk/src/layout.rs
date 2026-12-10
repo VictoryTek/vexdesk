@@ -132,14 +132,21 @@ pub struct Layout {
     dump: Dump,
 }
 
-/// The keymap for a Windows layout: written out from what it types, else
+/// The keymap for a Windows layout: written out from what it types, unless
+/// the table has the layout and the writing out would lose some of it; then
 /// named from the table, else US with a notice.
 pub fn keymap(layout: &Layout) -> Keymap {
-    if let Some(text) = generate(&layout.dump) {
-        return Keymap { text, notice: None };
-    }
     let klid = &layout.klid;
-    match xkb_layout(klid) {
+    let named = xkb_layout(klid);
+    if let Some(generated) = generate(&layout.dump) {
+        if generated.complete || named.is_none() {
+            return Keymap {
+                text: generated.text,
+                notice: None,
+            };
+        }
+    }
+    match named {
         Some(layout) => Keymap {
             text: keymap_text(layout),
             notice: None,
@@ -223,6 +230,23 @@ mod tests {
         assert!(sent.text.contains("replace key <AC01>"), "{}", sent.text);
     }
 
+    /// A ligature has no keysym: a layout the table knows is named instead.
+    #[test]
+    fn a_layout_that_cannot_be_written_out_is_named() {
+        let mut dump = generate::tests::recorded(include_str!("layout/fixtures/00000407.txt"));
+        dump.keys[1].typed[generate::PLAIN] = generate::Typed::Text("ab".to_owned());
+        let at = |klid: &str| {
+            keymap(&Layout {
+                klid: klid.to_owned(),
+                dump: dump.clone(),
+            })
+        };
+        assert_eq!(at("00000407").text, keymap_text("de"));
+        let unlisted = at("a0000407");
+        assert_eq!(unlisted.notice, None);
+        assert!(unlisted.text.contains("replace key <AE01>"));
+    }
+
     #[test]
     fn a_layout_id_matches_in_either_case() {
         assert_eq!(xkb_layout("0000040c"), Some("fr"));
@@ -293,7 +317,7 @@ mod tests {
 
         fn generated(fixture: &str) -> xkb::Keymap {
             let dump = generate::tests::recorded(fixture);
-            let text = generate::generate(&dump).expect("a keymap");
+            let text = generate::generate(&dump).expect("a keymap").text;
             compile(&text).unwrap_or_else(|| panic!("does not compile:\n{text}"))
         }
 
@@ -336,10 +360,62 @@ mod tests {
             }
         }
 
+        /// What a client reads for every recorded key in every state, through
+        /// the server's state: key types and Caps Lock included.
+        #[test]
+        fn every_recorded_state_types_what_windows_types() {
+            for (name, fixture) in [
+                ("de", include_str!("layout/fixtures/00000407.txt")),
+                ("fr", include_str!("layout/fixtures/0000040C.txt")),
+                ("mt", include_str!("layout/fixtures/0000043A.txt")),
+            ] {
+                let keymap = generated(fixture);
+                let mask = |m: &str| 1 << keymap.mod_get_index(m);
+                for key in generate::tests::recorded(fixture).keys {
+                    // The keypad's key goes by Num Lock, not by these.
+                    if key.evdev == generate::KEYPAD_DECIMAL {
+                        continue;
+                    }
+                    for (slot, want) in key.typed.iter().enumerate() {
+                        let shift = slot == generate::SHIFT || slot == generate::SHIFT_ALTGR;
+                        let altgr = [generate::ALTGR, generate::SHIFT_ALTGR, generate::CAPS_ALTGR]
+                            .contains(&slot);
+                        let caps = slot == generate::CAPS || slot == generate::CAPS_ALTGR;
+                        let mut state = xkb::State::new(&keymap);
+                        state.update_mask(
+                            if shift { mask("Shift") } else { 0 }
+                                | if altgr { mask("Mod5") } else { 0 },
+                            0,
+                            if caps { mask("Lock") } else { 0 },
+                            0,
+                            0,
+                            0,
+                        );
+                        let code = xkb::Keycode::new(key.evdev + 8);
+                        let at = format!("{name}: evdev {}, state {slot}", key.evdev);
+                        match want {
+                            generate::Typed::Text(text) => {
+                                assert_eq!(&state.key_get_utf8(code), text, "{at}")
+                            }
+                            generate::Typed::Dead(_) => assert!(
+                                xkb::keysym_get_name(state.key_get_one_sym(code))
+                                    .starts_with("dead_"),
+                                "{at}"
+                            ),
+                            generate::Typed::Nothing => {
+                                assert_eq!(state.key_get_utf8(code), "", "{at}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn greek_names_are_xkbs() {
             for c in ('Α'..='ω').filter(|c| c.is_alphabetic()) {
-                let name = generate::keysym(&generate::Typed::Text(c.to_string()));
+                let name =
+                    generate::keysym(&generate::Typed::Text(c.to_string())).expect("a keysym");
                 let keysym = xkb::keysym_from_name(&name, xkb::KEYSYM_NO_FLAGS);
                 if name.starts_with("Greek_") {
                     assert_eq!(xkb::keysym_to_utf32(keysym), u32::from(c), "{name}");

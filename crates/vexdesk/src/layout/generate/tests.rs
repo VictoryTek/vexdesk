@@ -75,11 +75,12 @@ fn dump(extra: Vec<Key>) -> Dump {
     Dump { keys }
 }
 
-fn line(keymap: &str, name: &str) -> String {
+fn line(keymap: &Generated, name: &str) -> String {
     keymap
+        .text
         .lines()
         .find(|l| l.contains(&format!("<{name}>")))
-        .unwrap_or_else(|| panic!("no <{name}> in\n{keymap}"))
+        .unwrap_or_else(|| panic!("no <{name}> in\n{}", keymap.text))
         .trim()
         .to_owned()
 }
@@ -92,10 +93,10 @@ fn a_dump_with_no_characters_is_no_layout() {
 #[test]
 fn a_layout_without_altgr_leaves_right_alt_alone() {
     let keymap = generate(&dump(vec![key(30, "a", "A")])).expect("a keymap");
-    assert!(!keymap.contains("ralt_switch"), "{keymap}");
+    assert!(!keymap.text.contains("ralt_switch"), "{}", keymap.text);
     assert_eq!(
         line(&keymap, "AE01"),
-        "replace key <AE01> { type[Group1]=\"TWO_LEVEL\", symbols[Group1]=[ U0031, U0021 ] };"
+        "replace key <AE01> { type[Group1]=\"VEXDESK_2_00\", symbols[Group1]=[ U0031, U0021 ] };"
     );
 }
 
@@ -112,32 +113,43 @@ fn caps_lock_and_altgr_choose_the_key_type() {
     accented.typed[CAPS_ALTGR] = text("Ś");
     let keymap = generate(&dump(vec![letter, euro, accented])).expect("a keymap");
     assert!(
-        keymap.contains("include \"level3(ralt_switch)\""),
-        "{keymap}"
+        keymap.text.contains("include \"level3(ralt_switch)\""),
+        "{}",
+        keymap.text
     );
-    assert!(line(&keymap, "AE01").contains("\"FOUR_LEVEL\""));
-    assert!(line(&keymap, "AC01").contains("\"FOUR_LEVEL_SEMIALPHABETIC\""));
-    assert!(line(&keymap, "AC02").contains("\"FOUR_LEVEL_ALPHABETIC\""));
+    assert!(line(&keymap, "AE01").contains("\"VEXDESK_4_00\""));
+    assert!(line(&keymap, "AC01").contains("\"VEXDESK_4_10\""));
+    assert!(line(&keymap, "AC02").contains("\"VEXDESK_4_11\""));
     assert!(line(&keymap, "AD03").contains("[ U0065, U0045, U20AC, VoidSymbol ]"));
 }
 
 #[test]
-fn dead_keys_ligatures_and_the_keypad_comma() {
+fn dead_keys_and_the_keypad_comma() {
     let mut accent = key(13, "x", "x");
     accent.typed[PLAIN] = Typed::Dead('´');
     accent.typed[SHIFT] = Typed::Dead('`');
-    let lam_alef = key(48, "لا", "ab");
     let comma = key(83, ",", ",");
-    let keymap = generate(&dump(vec![accent, lam_alef, comma])).expect("a keymap");
+    let keymap = generate(&dump(vec![accent, comma])).expect("a keymap");
     assert!(line(&keymap, "AE12").contains("[ dead_acute, dead_grave ]"));
-    assert!(line(&keymap, "AB05").contains("[ UFEFB, VoidSymbol ]"));
+    assert!(keymap.complete);
     assert!(line(&keymap, "KPDL").contains("[ KP_Delete, KP_Separator ]"));
+}
+
+#[test]
+fn what_no_keysym_holds_makes_it_incomplete() {
+    let mut accent = key(13, "x", "x");
+    accent.typed[PLAIN] = Typed::Dead('¤');
+    for lost in [accent, key(48, "لا", "x")] {
+        let keymap = generate(&dump(vec![lost])).expect("a keymap");
+        assert!(!keymap.complete);
+        assert!(keymap.text.contains("VoidSymbol"));
+    }
 }
 
 #[test]
 fn a_keypad_point_is_the_servers_own() {
     let keymap = generate(&dump(vec![key(83, ".", ".")])).expect("a keymap");
-    assert!(!keymap.contains("<KPDL>"), "{keymap}");
+    assert!(!keymap.text.contains("<KPDL>"), "{}", keymap.text);
 }
 
 /// The compose tables match Greek dead keys on these names, not on Unicode
