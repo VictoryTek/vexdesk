@@ -141,12 +141,15 @@ where
                 headless: output.is_headless(),
                 output: output.name.clone(),
             },
-            outputs: vec![ProtoOutput {
-                name: output.name.clone(),
-                width: output.width,
-                height: output.height,
-                scale_milli: (output.scale * 1000.0).round() as u32,
-            }],
+            outputs: crate::backend::hello_outputs(
+                backend.list_outputs(),
+                ProtoOutput {
+                    name: output.name.clone(),
+                    width: output.width,
+                    height: output.height,
+                    scale_milli: (output.scale * 1000.0).round() as u32,
+                },
+            ),
             features: features(),
         })
         .await?;
