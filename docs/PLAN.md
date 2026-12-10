@@ -73,7 +73,7 @@ Gate per step: a probe command (extend `gliff-probe`) proves the step on a real 
 - **Rules for upstream-owned files.**
   - New code goes only in fork-owned files: `crates/vexdesk/**`, `packaging/windows/` (the WiX source) and `.github/workflows/windows.yml`.
   - An upstream-owned file changes only for a small portability fix in a crate both platforms share (`gliff-proto`, `gliff-transport`, `gliff-sw`). Each fix gets a row in the table under "Rule: keep upstream files in sync-able shape", and is logged there only. No upstream pull request is opened or drafted.
-  - No protocol changes. The keyboard layout goes as XKB text that names the layout, and passwords go through `SSH_ASKPASS`.
+  - No protocol changes. The keyboard layout goes as XKB text, and passwords go through `SSH_ASKPASS`.
   - Checked 2026-11-27: `main` already holds upstream's latest release (gliff 0.4.3, 2026-11-12), so nothing is waiting to merge. The only upstream code these steps are expected to touch is `crates/gliff-transport/src/clipboard/*` (step 5), which upstream changed a lot in September and October. `Cargo.lock` changes in every step and is regenerated, not merged by hand.
 - **UI toolkit: egui, inside our own winit loop** (`egui-winit` and `egui-wgpu`, not `eframe`). The shortcut grab must see Super and Alt+Tab first, and `eframe` owns the event loop. The video becomes a wgpu texture. The window code is rewritten; the video, input and clipboard code stays.
 - **Icon:** a placeholder VexDesk monogram, made as an SVG plus a multi-size `.ico` in `crates/vexdesk/assets/`, replaceable at any time. Nothing from upstream's `pkgbuild/gliff.svg` is used.

@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 
 use super::{session, ClipLink, Picture, Slot, Ui, UiEvent};
 use crate::clip::{FromWin, ToWin, WinTx};
+use crate::layout::Layout;
 
 /// How long a test waits for something the session should do at once.
 const WAIT: Duration = Duration::from_secs(5);
@@ -157,7 +158,7 @@ pub struct FakeWindow {
     /// What the session asked of the Windows clipboard thread.
     to_win: std::sync::mpsc::Receiver<ToWin>,
     /// The Windows keyboard layout, as the window reads it.
-    layout: watch::Sender<String>,
+    layout: watch::Sender<Layout>,
 }
 
 impl FakeWindow {
@@ -248,7 +249,7 @@ impl FakeWindow {
 
     /// Switch the Windows keyboard layout (a KLID), as Win+Space does.
     pub fn set_layout(&self, klid: &str) {
-        self.layout.send_replace(klid.to_owned());
+        self.layout.send_replace(klid.into());
     }
 
     /// Close the window: its input channel goes away.
@@ -291,7 +292,7 @@ fn launch(
     let (input_tx, input_rx) = unbounded_channel();
     let (clip_events_tx, clip_events_rx) = unbounded_channel();
     let (win, to_win) = WinTx::detached();
-    let (layout, layout_rx) = watch::channel(klid.to_owned());
+    let (layout, layout_rx) = watch::channel(Layout::from(klid));
     let (shown, shown_rx) = watch::channel(true);
     let (cancel, cancel_rx) = unbounded_channel();
     let clip = ClipLink {
