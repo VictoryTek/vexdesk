@@ -52,8 +52,8 @@ pub struct Scene<'a> {
 
 pub enum Body<'a> {
     /// The shown Machine's picture, filling this part of the window (window
-    /// pixels).
-    Picture(Fit),
+    /// pixels), and the size of the remote's view.
+    Picture(Fit, (u32, u32)),
     /// A line for the user: connecting, or why the connection failed.
     Message(&'a str),
     /// ssh's question (a password), with what is typed so far.
@@ -397,13 +397,13 @@ impl Gui {
             // Where the hint goes: over the picture, or the message in its
             // place, as on Linux.
             let hint_area = match &mut scene.body {
-                Body::Picture(fit) => {
+                Body::Picture(fit, view) => {
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
                     let panel = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         if let Some(video) = video {
                             let fit = view::snap(fit);
-                            let size = (video.texture.width(), video.texture.height());
-                            let id = if view::sharp(&fit, size) {
+                            let stream = (video.texture.width(), video.texture.height());
+                            let id = if view::sharp(&fit, stream, *view) {
                                 video.sharp
                             } else {
                                 video.smooth

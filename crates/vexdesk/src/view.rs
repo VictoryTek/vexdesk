@@ -57,11 +57,13 @@ pub fn snap(fit: &Fit) -> Fit {
 
 /// Whether `fit`, already snapped, shows each picture pixel as a square of
 /// whole window pixels, two or more a side: sampled nearest, text then stays
-/// crisp. Any other size needs smooth sampling.
-pub fn sharp(fit: &Fit, view: (u32, u32)) -> bool {
+/// crisp. Any other size needs smooth sampling, and so does a `stream` the
+/// server made smaller than its `view`: the Linux viewer counts its zoom
+/// from the view too.
+pub fn sharp(fit: &Fit, stream: (u32, u32), view: (u32, u32)) -> bool {
     let (vw, vh) = (f64::from(view.0), f64::from(view.1));
     let zoom = (fit.w / vw).round();
-    zoom >= 2.0 && fit.w == zoom * vw && fit.h == zoom * vh
+    stream == view && zoom >= 2.0 && fit.w == zoom * vw && fit.h == zoom * vh
 }
 
 #[cfg(test)]
@@ -140,7 +142,10 @@ mod tests {
 
     #[test]
     fn only_a_whole_number_zoom_is_sharp() {
-        let at = |area| sharp(&snap(&fit((1920, 1080), area).unwrap()), (1920, 1080));
+        let at = |area| {
+            let fit = snap(&fit((1920, 1080), area).unwrap());
+            sharp(&fit, (1920, 1080), (1920, 1080))
+        };
         assert!(at((3840, 2160)));
         assert!(at((5760, 3240)));
         // Bars at the sides, half a pixel in, leave the zoom exact.
@@ -163,10 +168,17 @@ mod tests {
                     h,
                 },
                 (1920, 1080),
+                (1920, 1080),
             )
         };
         assert!(!of(3840.0, 2159.0));
         assert!(!of(3841.0, 2160.0));
         assert!(!of(5760.0, 2160.0));
+    }
+
+    #[test]
+    fn a_stream_the_server_made_smaller_stays_smooth() {
+        let window = snap(&fit((3840, 2160), (3840, 2160)).unwrap());
+        assert!(!sharp(&window, (1920, 1080), (3840, 2160)));
     }
 }
