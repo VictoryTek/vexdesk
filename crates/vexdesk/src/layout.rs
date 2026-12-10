@@ -119,7 +119,8 @@ pub fn keymap_text(layout: &str) -> String {
 pub struct Keymap {
     /// XKB keymap text for `Hello` or `Keymap`.
     pub text: String,
-    /// The line for the tab when the layout has no entry and US stands in.
+    /// The line for the tab when US stands in for the layout, or some of its
+    /// keys cannot be typed.
     pub notice: Option<String>,
 }
 
