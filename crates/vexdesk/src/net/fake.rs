@@ -266,6 +266,22 @@ pub fn start(klid: &str) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
 
 /// [`start`], with clipboard sharing on or off.
 pub fn start_with(klid: &str, share: bool) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
+    launch(klid, share, None)
+}
+
+/// [`start`], for a session that asked the server for `screen`.
+pub fn start_on(
+    klid: &str,
+    screen: Option<&'static str>,
+) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
+    launch(klid, true, screen)
+}
+
+fn launch(
+    klid: &str,
+    share: bool,
+    screen: Option<&'static str>,
+) -> (FakeServer, FakeWindow, JoinHandle<Result<()>>) {
     // A pipe each way, so one can break while the other still works.
     let (client_rd, server_wr) = tokio::io::duplex(PIPE);
     let (client_wr, server_rd) = tokio::io::duplex(PIPE);
@@ -286,7 +302,7 @@ pub fn start_with(klid: &str, share: bool) -> (FakeServer, FakeWindow, JoinHandl
         share,
     };
     let task = tokio::task::spawn_local(async move {
-        session(client_rd, client_wr, &ui, input_rx, clip, layout_rx).await
+        session(client_rd, client_wr, &ui, input_rx, clip, layout_rx, screen).await
     });
 
     let server = FakeServer {

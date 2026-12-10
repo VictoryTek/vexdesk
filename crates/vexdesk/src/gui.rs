@@ -17,7 +17,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::Window;
 
 use crate::adwaita::{self, alpha, Mark, Palette};
-use crate::machines::Status;
+use crate::machines::{ScreenMenu, Status};
 use crate::view::{self, Fit};
 
 /// The tab bar's height, in logical pixels. The picture goes below it.
@@ -38,6 +38,8 @@ const HINT_FADE: Duration = Duration::from_millis(400);
 pub struct Scene<'a> {
     /// Each tab's Machine and its state.
     pub tabs: Vec<(&'a str, &'a Status)>,
+    /// Each tab's screen menu, in the tabs' order.
+    pub menus: Vec<ScreenMenu>,
     /// The tab on screen, if any.
     pub shown: Option<&'a str>,
     /// The shown Machine's newest paste in progress, over its picture.
@@ -85,6 +87,11 @@ pub enum Action {
     },
     /// Fullscreen on or off.
     Fullscreen,
+    /// Mirror this screen of `machine`, or its default with `None`.
+    ChooseScreen {
+        machine: String,
+        screen: Option<String>,
+    },
 }
 
 /// egui's context, its winit input state and its wgpu painter, for the one
@@ -111,6 +118,8 @@ pub struct Gui {
     /// The paste box over the picture in the last frame, whose clicks are
     /// the window's.
     paste_box: Option<Rect>,
+    /// A tab's screen menu was open in the last frame.
+    menu_open: bool,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
 }
@@ -203,6 +212,7 @@ impl Gui {
             bar_shown: false,
             hint: None,
             paste_box: None,
+            menu_open: false,
             repaint_at: None,
         })
     }
@@ -321,6 +331,11 @@ impl Gui {
             .is_some_and(|r| r.contains(Pos2::new((x / ppp) as f32, (y / ppp) as f32)))
     }
 
+    /// Whether a tab's screen menu is open, so the pointer is the window's.
+    pub fn menu_open(&self) -> bool {
+        self.menu_open
+    }
+
     /// Drop `machine`'s picture, when the session that sent it is over.
     pub fn clear_picture(&mut self, machine: &str) {
         if let (Some(video), Some(rs)) = (self.video.remove(machine), self.painter.render_state()) {
@@ -342,7 +357,8 @@ impl Gui {
         let stats_on = &mut self.show_stats;
         let full = scene.fullscreen;
         // As on Linux, in use means focused.
-        let in_use = self.typing;
+        let in_use = self.typing || self.menu_open;
+        let mut menu_open = false;
         let shown = &mut self.bar_shown;
         let hint = hint_at(&mut self.hint, Instant::now());
         let mut paste_box = None;
@@ -367,7 +383,7 @@ impl Gui {
                     .exact_size(TAB_BAR)
                     .frame(frame)
                     .show(ui, |ui| {
-                        bar_contents(ui, &scene, address, stats_on, &mut action)
+                        bar_contents(ui, &scene, address, stats_on, &mut menu_open, &mut action)
                     });
             }
             let stats = scene.stats.filter(|line| *stats_on && !line.is_empty());
@@ -432,12 +448,13 @@ impl Gui {
             }
             if full && slide > 0.0 {
                 overlay_bar(ui, slide, frame, |ui| {
-                    bar_contents(ui, &scene, address, stats_on, &mut action)
+                    bar_contents(ui, &scene, address, stats_on, &mut menu_open, &mut action)
                 });
             }
         });
         self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
         self.paste_box = paste_box;
+        self.menu_open = menu_open;
         for command in std::mem::take(&mut out.platform_output.commands) {
             if let egui::OutputCommand::CopyText(text) = command {
                 self.state.set_clipboard_text(text);
@@ -525,6 +542,7 @@ fn bar_contents(
     scene: &Scene,
     address: &mut String,
     stats_on: &mut bool,
+    menu_open: &mut bool,
     action: &mut Option<Action>,
 ) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -540,20 +558,29 @@ fn bar_contents(
             *stats_on = !*stats_on;
         }
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            tab_bar(ui, scene, address, action)
+            tab_bar(ui, scene, address, menu_open, action)
         });
     });
 }
 
 /// A tab per Machine, then the + or, in its place, the address bar.
-fn tab_bar(ui: &mut egui::Ui, scene: &Scene, address: &mut String, action: &mut Option<Action>) {
+fn tab_bar(
+    ui: &mut egui::Ui,
+    scene: &Scene,
+    address: &mut String,
+    menu_open: &mut bool,
+    action: &mut Option<Action>,
+) {
     // More tabs than fit scroll sideways, with the wheel or by dragging the
     // bar; a drag on a tab moves the tab.
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for &(machine, status) in &scene.tabs {
-                machine_tab(ui, machine, status, scene.shown == Some(machine), action);
+            for (&(machine, status), menu) in scene.tabs.iter().zip(&scene.menus) {
+                let shown = scene.shown == Some(machine);
+                let tab = machine_tab(ui, machine, status, shown, action);
+                screen_menu(&tab, machine, menu, action);
+                *menu_open |= tab.context_menu_opened();
             }
             let tabs = !scene.tabs.is_empty();
             let focused = ui.memory(|m| m.has_focus(address_id()));
@@ -575,7 +602,7 @@ fn machine_tab(
     status: &Status,
     shown: bool,
     action: &mut Option<Action>,
-) {
+) -> egui::Response {
     let p = Palette::of(ui.visuals().dark_mode);
     let running = status.running();
     let hint = match status {
@@ -670,9 +697,35 @@ fn machine_tab(
             after: drop_after(),
         });
     }
-    if tab.on_hover_text(hint).clicked() {
+    let tab = tab.on_hover_text(hint);
+    if tab.clicked() {
         *action = Some(Action::Connect(machine.to_owned()));
     }
+    tab
+}
+
+/// A right click on a Machine's tab: which of its screens to mirror.
+fn screen_menu(
+    tab: &egui::Response,
+    machine: &str,
+    menu: &ScreenMenu,
+    action: &mut Option<Action>,
+) {
+    tab.context_menu(|ui| {
+        ui.label("Screen");
+        for row in &menu.rows {
+            if ui.selectable_label(row.chosen, &row.label).clicked() {
+                *action = Some(Action::ChooseScreen {
+                    machine: machine.to_owned(),
+                    screen: row.screen.clone(),
+                });
+                ui.close();
+            }
+        }
+        if !menu.listed {
+            ui.weak("Connect to list the screens");
+        }
+    });
 }
 
 /// Whether the shown tab's Session is up, so its keys go to the remote. The
@@ -1114,6 +1167,7 @@ mod tests {
         let down = Status::Connecting;
         let scene = |shown| Scene {
             tabs: vec![("a", &up), ("b", &down)],
+            menus: Vec::new(),
             shown,
             paste: None,
             stats: None,

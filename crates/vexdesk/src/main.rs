@@ -320,6 +320,8 @@ struct Session {
     connected: bool,
     /// A line from the Session for the user (an unknown keyboard layout).
     notice: Option<String>,
+    /// A line saying the saved screen was gone.
+    screen_notice: Option<String>,
     last_resize: Option<(u32, u32, u32)>,
     /// ssh's question waiting in the tab, and what is typed so far.
     asking: Option<(Question, String)>,
@@ -359,6 +361,8 @@ enum End {
     Incompatible(String),
     /// The host ended the Session, with the server's words.
     ByHost(String),
+    /// The screen asked for is not there.
+    ScreenGone,
 }
 
 struct App {
@@ -511,7 +515,10 @@ impl App {
     /// The window point as a remote pointer position, or `None` when the
     /// picture is not under it.
     fn to_remote(&self, p: PhysicalPosition<f64>) -> Option<(f64, f64)> {
+        // While a tab's menu is open every click is the window's, as one
+        // that only closes it must not reach the remote.
         if p.y < self.tab_bar_bottom()
+            || self.gui.as_ref().is_some_and(Gui::menu_open)
             || self.gui.as_ref().is_some_and(|g| g.on_paste_box(p.x, p.y))
         {
             return None;
@@ -534,7 +541,9 @@ impl App {
     fn start(&mut self, machine: String) {
         let mut target = SshTarget::new(machine.clone());
         target.server_bin = self.options.server_bin.clone();
-        target.server_args = self.options.server_args.clone();
+        let screen = asked_screen(&self.options.server_args, self.machines.screen(&machine))
+            .map(str::to_owned);
+        target.server_args = server_args(&self.options.server_args, screen.as_deref());
         target.ssh_args = self.options.ssh_args.clone();
         let id = self.next_id;
         self.next_id += 1;
@@ -568,6 +577,7 @@ impl App {
             input_rx,
             link,
             self.layout.subscribe(),
+            screen,
         ) {
             Ok(worker) => self.sessions.push(Session {
                 id,
@@ -588,6 +598,7 @@ impl App {
                 remote_cursor: None,
                 connected: false,
                 notice: None,
+                screen_notice: None,
                 last_resize: None,
                 asking: None,
             }),
@@ -633,6 +644,7 @@ impl App {
         };
         let session = self.sessions.remove(at);
         let machine = &session.machine;
+        let mut gone = None;
         match end {
             End::Dropped(reason) => {
                 self.failed |= reason.is_some();
@@ -656,10 +668,45 @@ impl App {
                 tracing::info!(machine, %message, "session ended by the host");
                 self.machines.ended_by_host(machine);
             }
+            End::ScreenGone => {
+                let name = self.machines.screen(machine).unwrap_or_default().to_owned();
+                tracing::warn!(machine, screen = name, "the saved screen is gone");
+                self.machines.choose_screen(machine, None);
+                self.machines.restart(machine);
+                gone = Some((
+                    machine.clone(),
+                    format!("Screen {name} is gone; showing the default screen."),
+                ));
+            }
         }
         self.leave_fullscreen_if_given_up(machine);
         // The worker has nothing left to do but finish; it is not waited for.
         self.drop_session(session, false);
+        if let Some((machine, line)) = gone {
+            self.start(machine.clone());
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.machine == machine) {
+                s.screen_notice = Some(line);
+            }
+        }
+        self.sync_shown();
+    }
+
+    /// Save the screen `machine` is to show, and start its running Session
+    /// again to show it.
+    fn choose_screen(&mut self, machine: &str, screen: Option<String>) {
+        if !self.machines.choose_screen(machine, screen) {
+            self.redraw_soon();
+            return;
+        }
+        if let Some(at) = self.sessions.iter().position(|s| s.machine == machine) {
+            let session = self.sessions.remove(at);
+            if let Some(tx) = &session.input {
+                let _ = tx.send(ClientMsg::Bye);
+            }
+            self.drop_session(session, true);
+        }
+        self.machines.restart(machine);
+        self.start(machine.to_owned());
         self.sync_shown();
     }
 
@@ -803,6 +850,11 @@ impl App {
         };
         let scene = Scene {
             tabs: self.machines.tabs().collect(),
+            menus: self
+                .machines
+                .tabs()
+                .map(|(m, _)| self.machines.screen_menu(m))
+                .collect(),
             shown,
             paste: paste.as_ref(),
             stats: stats.as_deref(),
@@ -813,11 +865,15 @@ impl App {
         let bar_was_shown = gui.bar_shown();
         let on_box = |gui: &Gui| self.cursor.is_some_and(|p| gui.on_paste_box(p.x, p.y));
         let was_on_box = on_box(gui);
+        let menu_was_open = gui.menu_open();
         let action = gui.paint(window, scene);
         let typing = gui.typing();
         // The tab bar slid in or out, or the paste box came or went, under a
         // pointer that has not moved.
-        if gui.bar_shown() != bar_was_shown || on_box(gui) != was_on_box {
+        if gui.bar_shown() != bar_was_shown
+            || on_box(gui) != was_on_box
+            || gui.menu_open() != menu_was_open
+        {
             self.show_cursor_at(self.cursor);
         }
         // Keys typed in the address bar stay out of the remote.
@@ -830,6 +886,9 @@ impl App {
             Some(Action::Stop(machine)) => self.stop(&machine),
             Some(Action::Forget(machine)) => self.forget(&machine),
             Some(Action::Answer) => self.answer(),
+            Some(Action::ChooseScreen { machine, screen }) => {
+                self.choose_screen(&machine, screen);
+            }
             Some(Action::Fullscreen) => self.toggle_fullscreen(),
             Some(Action::Move {
                 machine,
@@ -947,7 +1006,11 @@ impl App {
             Some(machine) => format!("VexDesk - {machine}"),
             None => "VexDesk".to_owned(),
         };
-        if let Some(notice) = self.shown_session().and_then(|s| s.notice.as_ref()) {
+        let session = self.shown_session();
+        let notices = session
+            .into_iter()
+            .flat_map(|s| [&s.screen_notice, &s.notice]);
+        for notice in notices.flatten() {
             title.push_str(" - ");
             title.push_str(notice);
         }
@@ -1096,7 +1159,11 @@ impl ApplicationHandler<AppEvent> for App {
                     self.take_cursor(event_loop, id, &shape);
                 }
             }
-            UiEvent::Connected { headless, video } => {
+            UiEvent::Connected {
+                headless,
+                video,
+                screens,
+            } => {
                 let show_local_pointer = self.options.show_local_pointer;
                 let Some(session) = self.session_mut(id) else {
                     return;
@@ -1115,6 +1182,9 @@ impl ApplicationHandler<AppEvent> for App {
                 session.connected = true;
                 let machine = session.machine.clone();
                 self.machines.set_status(&machine, Status::Connected);
+                self.machines.set_screens(&machine, screens);
+                // The title may hold the line about a screen that is gone.
+                self.update_title();
                 tracing::info!(headless, machine, "session up");
                 self.request_resize();
                 self.grab_if_ready();
@@ -1160,6 +1230,7 @@ impl ApplicationHandler<AppEvent> for App {
             UiEvent::Closed(reason) => self.ended(id, End::Dropped(reason)),
             UiEvent::Incompatible(reason) => self.ended(id, End::Incompatible(reason)),
             UiEvent::EndedByHost(message) => self.ended(id, End::ByHost(message)),
+            UiEvent::ScreenGone => self.ended(id, End::ScreenGone),
         }
     }
 
@@ -1367,6 +1438,24 @@ impl App {
     }
 }
 
+/// The screen to name to the server: the saved one, unless a `--server-arg`
+/// already says which screen to serve.
+fn asked_screen<'a>(base: &[String], saved: Option<&'a str>) -> Option<&'a str> {
+    let said = base
+        .iter()
+        .any(|a| a == "--headless" || a == "--output" || a.starts_with("--output="));
+    saved.filter(|name| !said && net::is_screen_name(name))
+}
+
+/// gliff-server's arguments: the command line's, and `--output` for `screen`.
+fn server_args(base: &[String], screen: Option<&str>) -> Vec<String> {
+    let mut args = base.to_vec();
+    if let Some(name) = screen {
+        args.extend(["--output".to_owned(), name.to_owned()]);
+    }
+    args
+}
+
 /// The whole notches in `lines` more of wheel travel, keeping the rest in
 /// `rest`, in the 120ths of a notch Windows counts in. Turning back drops
 /// what the other way had left.
@@ -1455,6 +1544,28 @@ mod tests {
         assert!(!forward_button(&mut kept, LEFT, true, false));
         assert!(forward_button(&mut kept, LEFT, true, true));
         assert!(forward_button(&mut kept, LEFT, false, true));
+    }
+
+    #[test]
+    fn a_saved_screen_is_named_on_the_servers_command_line() {
+        let base = ["--low-bandwidth".to_owned()];
+        let args = |base: &[String], saved| server_args(base, asked_screen(base, saved));
+        assert_eq!(args(&base, None), ["--low-bandwidth"]);
+        assert_eq!(
+            args(&base, Some("DP-2")),
+            ["--low-bandwidth", "--output", "DP-2"]
+        );
+        // The command line's own choice of screen wins.
+        for said in [
+            vec!["--headless"],
+            vec!["--output=DP-1"],
+            vec!["--output", "DP-1"],
+        ] {
+            let said: Vec<String> = said.into_iter().map(str::to_owned).collect();
+            assert_eq!(args(&said, Some("DP-2")), said);
+        }
+        // A hand edit that is no screen name stays off ssh's command line.
+        assert_eq!(args(&[], Some("DP-2; reboot")), Vec::<String>::new());
     }
 
     #[test]

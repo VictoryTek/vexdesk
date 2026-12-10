@@ -13,7 +13,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, Codec,
-    ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, FEATURE_LOCK_STATE, PROTOCOL_VERSION,
+    ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, ERROR_SETUP, FEATURE_LOCK_STATE,
+    PROTOCOL_VERSION,
 };
 use gliff_sw::{BgraFrame, Decoder};
 use gliff_transport::clipboard::progress::Progress;
@@ -27,6 +28,7 @@ use crate::askpass::{self, Question};
 use crate::clip::{Bridge, FromWin, WinTx};
 use crate::cursor::{payload_fits, CursorShape};
 use crate::layout;
+use crate::machines::Screen;
 use crate::ssh;
 
 #[cfg(test)]
@@ -114,6 +116,8 @@ pub enum UiEvent {
         headless: bool,
         /// The stats line until the first stats arrive.
         video: String,
+        /// The host's screens, without any Session's Private screen.
+        screens: Vec<Screen>,
     },
     /// The last second's stats.
     Stats(Stats),
@@ -132,6 +136,8 @@ pub enum UiEvent {
     /// The worker ended because the host ended the Session, with the
     /// server's words: it is not tried again by itself.
     EndedByHost(String),
+    /// The worker ended because the screen it asked for is not there.
+    ScreenGone,
 }
 
 /// The two ends cannot work together (another protocol version, or a
@@ -158,6 +164,29 @@ impl std::fmt::Display for EndedByHost {
 }
 
 impl std::error::Error for EndedByHost {}
+
+/// The server has no screen by the name asked for.
+#[derive(Debug)]
+struct ScreenGone;
+
+impl std::fmt::Display for ScreenGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the screen is gone")
+    }
+}
+
+impl std::error::Error for ScreenGone {}
+
+/// Whether `name` is a screen to offer: a plain connector name, since it
+/// goes on ssh's remote command line, and no Session's Private screen.
+pub fn is_screen_name(name: &str) -> bool {
+    !name.starts_with("gliff-")
+        && !name.starts_with('-')
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
 
 /// The error for a server `Error` after which the Session is not tried again,
 /// or `None` for one that is.
@@ -284,6 +313,7 @@ pub fn spawn(
     input: UnboundedReceiver<ClientMsg>,
     clip: ClipLink,
     layout: watch::Receiver<String>,
+    screen: Option<String>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("vexdesk-net".into())
@@ -311,9 +341,16 @@ pub fn spawn(
                 // `ssh.child` stays alive until the session ends; dropping it
                 // kills ssh.
                 let _child = ssh.child;
-                match session(ssh.stdout, ssh.stdin, &ui, input, clip, layout).await {
+                let screen = screen.as_deref();
+                match session(ssh.stdout, ssh.stdin, &ui, input, clip, layout, screen).await {
                     Ok(()) => Ok(()),
-                    Err(e) if e.is::<Incompatible>() || e.is::<EndedByHost>() => Err(e),
+                    Err(e)
+                        if e.is::<Incompatible>()
+                            || e.is::<EndedByHost>()
+                            || e.is::<ScreenGone>() =>
+                    {
+                        Err(e)
+                    }
                     // ssh's own words say why, when the connection is all
                     // the session saw end.
                     Err(e) => Err(anyhow::anyhow!(ssh.stderr.explain(format!("{e:#}")).await)),
@@ -325,6 +362,9 @@ pub fn spawn(
 
 /// The event for a worker that ended on `e`.
 fn closed_by(e: anyhow::Error) -> UiEvent {
+    if e.is::<ScreenGone>() {
+        return UiEvent::ScreenGone;
+    }
     e.downcast::<Incompatible>()
         .map(|Incompatible(message)| UiEvent::Incompatible(message))
         .or_else(|e| {
@@ -384,6 +424,8 @@ async fn session<R, W>(
     mut input: UnboundedReceiver<ClientMsg>,
     mut clip: ClipLink,
     mut layout: watch::Receiver<String>,
+    // The screen named on the server's command line, if any.
+    screen: Option<&str>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -422,13 +464,14 @@ where
         let mut got_ack = false;
         let mut headless = false;
         let mut server_locks = false;
+        let mut screens = Vec::new();
         loop {
             match reader.read_msg::<ServerMsg>().await? {
                 ServerMsg::HelloAck {
                     version,
                     session,
                     features,
-                    ..
+                    outputs,
                 } => {
                     if version != PROTOCOL_VERSION {
                         let why = version_mismatch(PROTOCOL_VERSION, version);
@@ -436,6 +479,15 @@ where
                     }
                     headless = session.headless;
                     server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                    screens = outputs
+                        .into_iter()
+                        .filter(|o| is_screen_name(&o.name))
+                        .map(|o| Screen {
+                            name: o.name,
+                            width: o.width,
+                            height: o.height,
+                        })
+                        .collect();
                     got_ack = true;
                 }
                 ServerMsg::Ping { t } => writer.write_msg(&ClientMsg::Pong { t }).await?,
@@ -462,7 +514,15 @@ where
                         server_locks,
                         pipeline,
                         fps_cap,
+                        screens,
                     ));
+                }
+                // gliff-server's words for a `--output` it cannot find.
+                ServerMsg::Error { code, message, .. }
+                    if code == ERROR_SETUP
+                        && screen.is_some_and(|s| message == format!("no output {s}")) =>
+                {
+                    return Err(ScreenGone.into())
                 }
                 ServerMsg::Error { code, message, .. } => {
                     return Err(final_error(code, &message)
@@ -472,7 +532,7 @@ where
             }
         }
     };
-    let (mut cfg, headless, server_locks, pipeline, mut fps_cap) = tokio::select! {
+    let (mut cfg, headless, server_locks, pipeline, mut fps_cap, screens) = tokio::select! {
         done = handshake => done?,
         _ = async { while input.recv().await.is_some() {} } => return Ok(()),
     };
@@ -482,6 +542,7 @@ where
     ui.send(UiEvent::Connected {
         headless,
         video: video.clone(),
+        screens,
     });
 
     // Writes run on their own task so reading never waits on a write.
@@ -1088,6 +1149,66 @@ mod tests {
             server.send(ack).await;
             assert_eq!(incompatible(task).await, "Client version is too old");
         });
+    }
+
+    #[test]
+    fn the_hosts_screens_reach_the_window_without_private_ones() {
+        run_local(async {
+            let (mut server, mut window, _task) = fake::start(US);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            let mut ack = fake::hello_ack(false);
+            let ServerMsg::HelloAck { outputs, .. } = &mut ack else {
+                unreachable!()
+            };
+            for name in ["HDMI-A-1", "gliff-2", "x;reboot"] {
+                outputs.push(gliff_proto::OutputInfo {
+                    name: name.into(),
+                    width: 1080,
+                    height: 1920,
+                    scale_milli: 1000,
+                });
+            }
+            server.send(ack).await;
+            server
+                .send(fake::stream_config(320, 240, ChromaMode::Single420))
+                .await;
+            let UiEvent::Connected { screens, .. } = window.event().await else {
+                panic!("not connected");
+            };
+            let names: Vec<&str> = screens.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["DP-1", "HDMI-A-1"]);
+        });
+    }
+
+    /// How a session asked for `screen` ends when setup fails with `message`.
+    fn setup_failure(screen: Option<&'static str>, message: &str) -> UiEvent {
+        run_local(async {
+            let (mut server, _window, task) = fake::start_on(US, screen);
+            assert!(matches!(server.recv().await, ClientMsg::Hello { .. }));
+            server
+                .send(ServerMsg::error(gliff_proto::ERROR_SETUP, message))
+                .await;
+            closed_by(fake::ended(task).await.expect_err("setup failed"))
+        })
+    }
+
+    #[test]
+    fn a_screen_that_is_not_there_ends_as_gone() {
+        assert!(matches!(
+            setup_failure(Some("DP-2"), "no output DP-2"),
+            UiEvent::ScreenGone
+        ));
+        // Another screen, another failure, or no screen asked for: a drop.
+        for (screen, message) in [
+            (Some("DP-2"), "no output DP-3"),
+            (Some("DP-2"), "no Hyprland"),
+            (None, "no output DP-2"),
+        ] {
+            assert!(matches!(
+                setup_failure(screen, message),
+                UiEvent::Closed(Some(_))
+            ));
+        }
     }
 
     #[test]
