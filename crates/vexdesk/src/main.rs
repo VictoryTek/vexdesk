@@ -1394,19 +1394,8 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 impl App {
-    /// winit reports a wheel up as a positive `y`; the protocol, like GTK,
-    /// counts scrolling down as positive. A precision touchpad and a
-    /// high-resolution wheel send parts of a notch, which Windows does not
-    /// tell from a wheel, so only whole notches are sent.
     fn scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
-        let (dx, dy, discrete) = match delta {
-            MouseScrollDelta::LineDelta(x, y) => {
-                let x = notches(&mut self.wheel.0, x);
-                let y = -notches(&mut self.wheel.1, y);
-                (f64::from(x) * LINE_PX, f64::from(y) * LINE_PX, Some((x, y)))
-            }
-            MouseScrollDelta::PixelDelta(p) => (p.x, -p.y, None),
-        };
+        let (dx, dy, discrete) = travel(&mut self.wheel, delta);
         let stop = phase == TouchPhase::Ended;
         for (axis, value, step) in [
             (Axis::Vertical, dy, discrete.map(|d| d.1)),
@@ -1422,6 +1411,23 @@ impl App {
                 stop,
             });
         }
+    }
+}
+
+/// The pixels right and down, and any whole wheel notches, that `delta`
+/// scrolls. winit counts content moving right and down (a wheel tilted left,
+/// or rolled up) as positive; the protocol, like GTK, the opposite. A
+/// precision touchpad and a high-resolution wheel send parts of a notch,
+/// which Windows does not tell from a wheel, so only whole notches are sent,
+/// keeping the rest in `rest`.
+fn travel(rest: &mut (i32, i32), delta: MouseScrollDelta) -> (f64, f64, Option<(i32, i32)>) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => {
+            let x = -notches(&mut rest.0, x);
+            let y = -notches(&mut rest.1, y);
+            (f64::from(x) * LINE_PX, f64::from(y) * LINE_PX, Some((x, y)))
+        }
+        MouseScrollDelta::PixelDelta(p) => (-p.x, -p.y, None),
     }
 }
 
@@ -1514,6 +1520,17 @@ fn forward_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_right_and_down_is_positive_for_the_remote() {
+        // winit counts content moving right and down as positive: the wheel
+        // tilted left, or rolled up.
+        let line = |x, y| travel(&mut (0, 0), MouseScrollDelta::LineDelta(x, y));
+        assert_eq!(line(-1.0, -1.0), (LINE_PX, LINE_PX, Some((1, 1))));
+        assert_eq!(line(1.0, 1.0), (-LINE_PX, -LINE_PX, Some((-1, -1))));
+        let pixels = MouseScrollDelta::PixelDelta((-3.0, -5.0).into());
+        assert_eq!(travel(&mut (0, 0), pixels), (3.0, 5.0, None));
+    }
 
     #[test]
     fn the_local_pointer_is_kept_only_when_asked_for() {
