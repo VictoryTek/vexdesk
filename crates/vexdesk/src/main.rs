@@ -1450,9 +1450,11 @@ fn remote_words(args: &[String]) -> Vec<String> {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (None, '\'' | '"') => quote = Some(c),
-            (None, '\\') => word.extend(chars.next()),
+            // A backslash before a newline takes both out.
+            (None, '\\') => word.extend(chars.next().filter(|&c| c != '\n')),
             // Inside double quotes a backslash escapes only these.
             (Some('"'), '\\') => match chars.next() {
+                Some('\n') => {}
                 Some(next @ ('"' | '\\' | '$' | '`')) => word.push(next),
                 next => word.extend([Some('\\'), next].into_iter().flatten()),
             },
@@ -1582,6 +1584,8 @@ mod tests {
             vec!["\"--output=DP-1\""],
             vec!["--out\\put=DP-1"],
             vec!["--out''put", "DP-1"],
+            vec!["--out\\\nput=DP-1"],
+            vec!["\"--out\\\nput=DP-1\""],
         ] {
             let said: Vec<String> = said.into_iter().map(str::to_owned).collect();
             assert_eq!(args(&said, Some("DP-2")), said);
