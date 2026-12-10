@@ -128,6 +128,7 @@ fn dead_keys_and_the_keypad_comma() {
     let mut accent = key(13, "x", "x");
     accent.typed[PLAIN] = Typed::Dead('´');
     accent.typed[SHIFT] = Typed::Dead('`');
+    accent.typed[CAPS] = Typed::Dead('´');
     let comma = key(83, ",", ",");
     let keymap = generate(&dump(vec![accent, comma])).expect("a keymap");
     assert!(line(&keymap, "AE12").contains("[ dead_acute, dead_grave ]"));
@@ -144,6 +145,14 @@ fn what_no_keysym_holds_makes_it_incomplete() {
         assert!(!keymap.complete);
         assert!(keymap.text.contains("VoidSymbol"));
     }
+}
+
+/// Swiss German's ö: Ö with Caps Lock, é with Shift.
+#[test]
+fn a_character_only_caps_lock_gives_makes_it_incomplete() {
+    let mut umlaut = key(39, "ö", "é");
+    umlaut.typed[CAPS] = text("Ö");
+    assert!(!generate(&dump(vec![umlaut])).expect("a keymap").complete);
 }
 
 #[test]

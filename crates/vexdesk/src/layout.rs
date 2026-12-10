@@ -330,7 +330,9 @@ mod tests {
 
         fn generated(fixture: &str) -> xkb::Keymap {
             let dump = generate::tests::recorded(fixture);
-            let text = generate::generate(&dump).expect("a keymap").text;
+            let generated = generate::generate(&dump).expect("a keymap");
+            assert!(generated.complete);
+            let text = generated.text;
             compile(&text).unwrap_or_else(|| panic!("does not compile:\n{text}"))
         }
 

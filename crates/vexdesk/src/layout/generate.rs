@@ -258,6 +258,14 @@ pub fn generate(dump: &Dump) -> Option<Generated> {
                     })
                 })
                 .collect();
+            // A third character under Caps Lock (Swiss German's Ö on ö, é)
+            // has no level in our types.
+            let third = |plain: usize, shift: usize, caps: usize| {
+                key.typed[caps] != key.typed[plain] && key.typed[caps] != key.typed[shift]
+            };
+            if third(PLAIN, SHIFT, CAPS) || (levels == 4 && third(ALTGR, SHIFT_ALTGR, CAPS_ALTGR)) {
+                complete = false;
+            }
             (key_type(&key.typed, levels), syms.join(", "))
         };
         symbols.push_str(&format!(
