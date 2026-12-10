@@ -132,13 +132,17 @@ pub struct Layout {
     dump: Dump,
 }
 
-/// The keymap for a Windows layout: written out from what it types, unless
+/// Plain US, which is sent by name: GNOME 46 to 49 take key codes only from a
+/// viewer whose keymap equals the server's, which a written out one never does.
+const US: &str = "00000409";
+
+/// The keymap for a Windows layout: US by name; any other written out from what it types, unless
 /// the table has the layout and the writing out would lose some of it; then
 /// named from the table, else US with a notice.
 pub fn keymap(layout: &Layout) -> Keymap {
     let klid = &layout.klid;
     let named = xkb_layout(klid);
-    if let Some(generated) = generate(&layout.dump) {
+    if let Some(generated) = generate(&layout.dump).filter(|_| klid != US) {
         if generated.complete || named.is_none() {
             return Keymap {
                 text: generated.text,
@@ -228,6 +232,15 @@ mod tests {
         });
         assert_eq!(sent.notice, None);
         assert!(sent.text.contains("replace key <AC01>"), "{}", sent.text);
+    }
+
+    #[test]
+    fn plain_us_goes_by_name_even_when_read() {
+        let sent = keymap(&Layout {
+            klid: "00000409".to_owned(),
+            dump: generate::tests::recorded(include_str!("layout/fixtures/00000407.txt")),
+        });
+        assert_eq!(sent.text, keymap_text("us"));
     }
 
     /// A ligature has no keysym: a layout the table knows is named instead.
