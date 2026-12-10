@@ -178,9 +178,11 @@ impl std::fmt::Display for ScreenGone {
 impl std::error::Error for ScreenGone {}
 
 /// Whether `name` is a screen to offer: a plain connector name, since it
-/// goes on ssh's remote command line, and no Session's Private screen.
+/// goes on ssh's remote command line, and no Session's Private screen
+/// (`gliff-N`, or Mutter's `Meta-N` for another Session's on GNOME).
 pub fn is_screen_name(name: &str) -> bool {
     !name.starts_with("gliff-")
+        && !name.starts_with("Meta-")
         && !name.starts_with('-')
         && !name.is_empty()
         && name
@@ -1160,7 +1162,7 @@ mod tests {
             let ServerMsg::HelloAck { outputs, .. } = &mut ack else {
                 unreachable!()
             };
-            for name in ["HDMI-A-1", "gliff-2", "x;reboot"] {
+            for name in ["HDMI-A-1", "gliff-2", "Meta-0", "x;reboot"] {
                 outputs.push(gliff_proto::OutputInfo {
                     name: name.into(),
                     width: 1080,

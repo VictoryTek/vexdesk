@@ -36,10 +36,8 @@ const HINT_FADE: Duration = Duration::from_millis(400);
 
 /// What the window shows: the tab bar, with the address bar, over the body.
 pub struct Scene<'a> {
-    /// Each tab's Machine and its state.
-    pub tabs: Vec<(&'a str, &'a Status)>,
-    /// Each tab's screen menu, in the tabs' order.
-    pub menus: Vec<ScreenMenu>,
+    /// Each tab's Machine, its state and its screen menu.
+    pub tabs: Vec<(&'a str, &'a Status, ScreenMenu)>,
     /// The tab on screen, if any.
     pub shown: Option<&'a str>,
     /// The shown Machine's newest paste in progress, over its picture.
@@ -311,12 +309,6 @@ impl Gui {
         );
     }
 
-    /// Whether the address bar has the keyboard focus, so keys are typed
-    /// there and not sent to the remote.
-    pub fn typing(&self) -> bool {
-        self.typing
-    }
-
     /// Whether the fullscreen tab bar is slid in over the picture, so the
     /// pointer there is the window's. Out of fullscreen it means nothing.
     pub fn bar_shown(&self) -> bool {
@@ -329,6 +321,12 @@ impl Gui {
         let ppp = f64::from(self.ctx.pixels_per_point());
         self.paste_box
             .is_some_and(|r| r.contains(Pos2::new((x / ppp) as f32, (y / ppp) as f32)))
+    }
+
+    /// Whether keys are the window's and not the remote's: typed in the
+    /// address bar, or while a tab's menu is open (Escape closes it).
+    pub fn keys_local(&self) -> bool {
+        self.typing || self.menu_open
     }
 
     /// Whether a tab's screen menu is open, so the pointer is the window's.
@@ -576,7 +574,7 @@ fn tab_bar(
     egui::ScrollArea::horizontal().show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (&(machine, status), menu) in scene.tabs.iter().zip(&scene.menus) {
+            for &(machine, status, ref menu) in &scene.tabs {
                 let shown = scene.shown == Some(machine);
                 let tab = machine_tab(ui, machine, status, shown, action);
                 screen_menu(&tab, machine, menu, action);
@@ -734,7 +732,7 @@ fn remote_has_keys(scene: &Scene) -> bool {
     scene
         .tabs
         .iter()
-        .any(|&(m, status)| scene.shown == Some(m) && matches!(status, Status::Connected))
+        .any(|&(m, status, _)| scene.shown == Some(m) && matches!(status, Status::Connected))
 }
 
 /// The + as a flat button. As on Linux, Tab reaches it and Enter or Space
@@ -1165,9 +1163,12 @@ mod tests {
     fn only_a_connected_shown_tab_has_the_keys() {
         let up = Status::Connected;
         let down = Status::Connecting;
+        let menu = || ScreenMenu {
+            rows: Vec::new(),
+            listed: false,
+        };
         let scene = |shown| Scene {
-            tabs: vec![("a", &up), ("b", &down)],
-            menus: Vec::new(),
+            tabs: vec![("a", &up, menu()), ("b", &down, menu())],
             shown,
             paste: None,
             stats: None,

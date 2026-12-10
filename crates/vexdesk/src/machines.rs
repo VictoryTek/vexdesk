@@ -162,6 +162,9 @@ pub struct Machines {
     retry_at: HashMap<String, Instant>,
     /// Each Machine's screens, as it listed them this run.
     screens: HashMap<String, Vec<Screen>>,
+    /// The line saying a Machine's saved screen was gone, until another is
+    /// chosen or its Session is stopped.
+    gone: HashMap<String, String>,
 }
 
 impl Machines {
@@ -182,6 +185,7 @@ impl Machines {
             passwords: HashMap::new(),
             retry_at: HashMap::new(),
             screens: HashMap::new(),
+            gone: HashMap::new(),
         }
     }
 
@@ -267,6 +271,7 @@ impl Machines {
         *status = Status::Stopped;
         self.passwords.remove(machine);
         self.retry_at.remove(machine);
+        self.gone.remove(machine);
         if self.config.open.iter().any(|m| m == machine) {
             self.config.open.retain(|m| m != machine);
             self.save();
@@ -288,6 +293,7 @@ impl Machines {
         self.tabs.remove(at);
         self.passwords.remove(machine);
         self.screens.remove(machine);
+        self.gone.remove(machine);
         self.config.screens.remove(machine);
         self.config.machines.retain(|m| m != machine);
         self.config.open.retain(|m| m != machine);
@@ -464,6 +470,7 @@ impl Machines {
             return false;
         }
         let running = status.running();
+        self.gone.remove(machine);
         match screen {
             Some(screen) => self.config.screens.insert(machine.to_owned(), screen),
             None => self.config.screens.remove(machine),
@@ -482,6 +489,23 @@ impl Machines {
             *status = Status::Connecting;
             self.retry_at.remove(machine);
         }
+    }
+
+    /// `machine`'s server has no screen by the saved name: forget it and
+    /// connect again, on the default.
+    pub fn screen_gone(&mut self, machine: &str) {
+        if let Some(name) = self.config.screens.remove(machine) {
+            self.save();
+            let line = format!("Screen {name} is gone; showing the default screen.");
+            tracing::warn!(machine, "{line}");
+            self.gone.insert(machine.to_owned(), line);
+        }
+        self.restart(machine);
+    }
+
+    /// The line to show for a saved screen that was gone.
+    pub fn gone_notice(&self, machine: &str) -> Option<&str> {
+        self.gone.get(machine).map(String::as_str)
     }
 
     /// Keep the screens `machine`'s server listed.
@@ -1173,6 +1197,26 @@ mod tests {
         m.stop("ana@box");
         m.restart("ana@box");
         assert_eq!(m.status("ana@box"), Some(&Status::Stopped));
+    }
+
+    #[test]
+    fn a_screen_that_is_gone_falls_back_and_says_so_until_a_new_pick() {
+        let file = TempConfig::new("screen-gone");
+        let mut m = Machines::load(file.path());
+        m.connect("ana@box");
+        m.choose_screen("ana@box", Some("DP-2".into()));
+        m.screen_gone("ana@box");
+        assert_eq!(m.screen("ana@box"), None);
+        assert_eq!(m.status("ana@box"), Some(&Status::Connecting));
+        assert_eq!(Machines::load(file.path()).screen("ana@box"), None);
+        // The line outlasts a drop of the Session that replaced it.
+        m.dropped("ana@box", "gone".into(), Instant::now());
+        assert_eq!(
+            m.gone_notice("ana@box"),
+            Some("Screen DP-2 is gone; showing the default screen.")
+        );
+        m.choose_screen("ana@box", Some("DP-1".into()));
+        assert_eq!(m.gone_notice("ana@box"), None);
     }
 
     #[test]

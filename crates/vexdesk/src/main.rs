@@ -320,8 +320,6 @@ struct Session {
     connected: bool,
     /// A line from the Session for the user (an unknown keyboard layout).
     notice: Option<String>,
-    /// A line saying the saved screen was gone.
-    screen_notice: Option<String>,
     last_resize: Option<(u32, u32, u32)>,
     /// ssh's question waiting in the tab, and what is typed so far.
     asking: Option<(Question, String)>,
@@ -429,7 +427,7 @@ impl App {
 
     /// Whether keys go to the address bar.
     fn typing(&self) -> bool {
-        self.gui.as_ref().is_some_and(Gui::typing)
+        self.gui.as_ref().is_some_and(Gui::keys_local)
     }
 
     /// A running Session is on screen, so the picture, pointer and keys are
@@ -598,7 +596,6 @@ impl App {
                 remote_cursor: None,
                 connected: false,
                 notice: None,
-                screen_notice: None,
                 last_resize: None,
                 asking: None,
             }),
@@ -617,6 +614,12 @@ impl App {
         if !self.machines.stop(machine) {
             return;
         }
+        self.say_bye(machine);
+        self.sync_shown();
+    }
+
+    /// End `machine`'s running worker, if any, with a Bye.
+    fn say_bye(&mut self, machine: &str) {
         if let Some(at) = self.sessions.iter().position(|s| s.machine == machine) {
             let session = self.sessions.remove(at);
             if let Some(tx) = &session.input {
@@ -624,7 +627,6 @@ impl App {
             }
             self.drop_session(session, true);
         }
-        self.sync_shown();
     }
 
     /// Remove `machine`'s tab, which is not running.
@@ -644,7 +646,7 @@ impl App {
         };
         let session = self.sessions.remove(at);
         let machine = &session.machine;
-        let mut gone = None;
+        let again = matches!(end, End::ScreenGone);
         match end {
             End::Dropped(reason) => {
                 self.failed |= reason.is_some();
@@ -668,25 +670,15 @@ impl App {
                 tracing::info!(machine, %message, "session ended by the host");
                 self.machines.ended_by_host(machine);
             }
-            End::ScreenGone => {
-                let name = self.machines.screen(machine).unwrap_or_default().to_owned();
-                tracing::warn!(machine, screen = name, "the saved screen is gone");
-                self.machines.choose_screen(machine, None);
-                self.machines.restart(machine);
-                gone = Some((
-                    machine.clone(),
-                    format!("Screen {name} is gone; showing the default screen."),
-                ));
-            }
+            End::ScreenGone => self.machines.screen_gone(machine),
         }
         self.leave_fullscreen_if_given_up(machine);
+        // A Machine that lost its screen starts again at once.
+        let again = again.then(|| machine.clone());
         // The worker has nothing left to do but finish; it is not waited for.
         self.drop_session(session, false);
-        if let Some((machine, line)) = gone {
-            self.start(machine.clone());
-            if let Some(s) = self.sessions.iter_mut().find(|s| s.machine == machine) {
-                s.screen_notice = Some(line);
-            }
+        if let Some(machine) = again {
+            self.start(machine);
         }
         self.sync_shown();
     }
@@ -694,17 +686,16 @@ impl App {
     /// Save the screen `machine` is to show, and start its running Session
     /// again to show it.
     fn choose_screen(&mut self, machine: &str, screen: Option<String>) {
-        if !self.machines.choose_screen(machine, screen) {
-            self.redraw_soon();
+        let asked = |app: &Self| {
+            asked_screen(&app.options.server_args, app.machines.screen(machine)).map(str::to_owned)
+        };
+        let before = asked(self);
+        // A `--server-arg` naming a screen leaves nothing to start again for.
+        if !self.machines.choose_screen(machine, screen) || asked(self) == before {
+            self.sync_shown();
             return;
         }
-        if let Some(at) = self.sessions.iter().position(|s| s.machine == machine) {
-            let session = self.sessions.remove(at);
-            if let Some(tx) = &session.input {
-                let _ = tx.send(ClientMsg::Bye);
-            }
-            self.drop_session(session, true);
-        }
+        self.say_bye(machine);
         self.machines.restart(machine);
         self.start(machine.to_owned());
         self.sync_shown();
@@ -849,11 +840,10 @@ impl App {
             },
         };
         let scene = Scene {
-            tabs: self.machines.tabs().collect(),
-            menus: self
+            tabs: self
                 .machines
                 .tabs()
-                .map(|(m, _)| self.machines.screen_menu(m))
+                .map(|(m, status)| (m, status, self.machines.screen_menu(m)))
                 .collect(),
             shown,
             paste: paste.as_ref(),
@@ -861,13 +851,13 @@ impl App {
             fullscreen,
             body,
         };
-        let was_typing = gui.typing();
+        let was_typing = gui.keys_local();
         let bar_was_shown = gui.bar_shown();
         let on_box = |gui: &Gui| self.cursor.is_some_and(|p| gui.on_paste_box(p.x, p.y));
         let was_on_box = on_box(gui);
         let menu_was_open = gui.menu_open();
         let action = gui.paint(window, scene);
-        let typing = gui.typing();
+        let typing = gui.keys_local();
         // The tab bar slid in or out, or the paste box came or went, under a
         // pointer that has not moved.
         if gui.bar_shown() != bar_was_shown
@@ -876,7 +866,7 @@ impl App {
         {
             self.show_cursor_at(self.cursor);
         }
-        // Keys typed in the address bar stay out of the remote.
+        // Keys for the address bar or an open menu stay out of the remote.
         if typing && !was_typing {
             self.grab.set_active(false);
             self.release_keys();
@@ -1006,11 +996,12 @@ impl App {
             Some(machine) => format!("VexDesk - {machine}"),
             None => "VexDesk".to_owned(),
         };
-        let session = self.shown_session();
-        let notices = session
-            .into_iter()
-            .flat_map(|s| [&s.screen_notice, &s.notice]);
-        for notice in notices.flatten() {
+        let gone = self
+            .machines
+            .shown()
+            .and_then(|m| self.machines.gone_notice(m));
+        let notice = self.shown_session().and_then(|s| s.notice.as_deref());
+        for notice in [gone, notice].into_iter().flatten() {
             title.push_str(" - ");
             title.push_str(notice);
         }
