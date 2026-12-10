@@ -156,6 +156,15 @@ fn code_point(c: char) -> String {
     }
 }
 
+impl Dump {
+    /// Whether any key types a letter from a to z.
+    pub fn types_latin(&self) -> bool {
+        self.keys.iter().any(|key| {
+            matches!(&key.typed[PLAIN], Typed::Text(t) if t.len() == 1 && t.as_bytes()[0].is_ascii_lowercase())
+        })
+    }
+}
+
 /// The keysym name for what a key types, or `None` for what no keysym holds:
 /// a ligature, or a dead key XKB has no name for.
 pub(super) fn keysym(typed: &Typed) -> Option<String> {

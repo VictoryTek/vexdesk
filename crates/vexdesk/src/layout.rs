@@ -4,15 +4,15 @@
 //! `generate`) as XKB text, which the server's xkbcommon completes from its
 //! own XKB data. A layout that cannot be read is named from [`TABLE`].
 
-/// Windows layout IDs (KLIDs) and the XKB layout, with its variant, that
-/// puts the same characters on the same keys. Layouts typed through an IME
-/// (Chinese) sit on the US keys.
 mod generate;
 #[cfg(windows)]
 mod read;
 
 use generate::{generate, Dump};
 
+/// Windows layout IDs (KLIDs) and the XKB layout, with its variant, that
+/// puts the same characters on the same keys. Layouts typed through an IME
+/// (Chinese) sit on the US keys.
 const TABLE: &[(&str, &str)] = &[
     ("00000401", "ara"),            // Arabic (101)
     ("00000402", "bg"),             // Bulgarian (Typewriter)
@@ -136,23 +136,27 @@ pub struct Layout {
 /// viewer whose keymap equals the server's, which a written out one never does.
 const US: &str = "00000409";
 
-/// The keymap for a Windows layout: US by name; any other written out from what it types, unless
-/// the table has the layout and the writing out would lose some of it; then
-/// named from the table, else US with a notice.
+/// The keymap for a Windows layout. By name from the table: US, a listed
+/// layout with no Latin letters (GNOME 46 to 49 find Cyrillic or Hebrew keys
+/// only by the keysyms XKB's own layouts use), and a listed one that writing
+/// out would lose some of. Else written out from what it types. With neither,
+/// US with a notice.
 pub fn keymap(layout: &Layout) -> Keymap {
     let klid = &layout.klid;
     let named = xkb_layout(klid);
+    let latin = layout.dump.types_latin();
     if let Some(generated) = generate(&layout.dump).filter(|_| klid != US) {
-        if generated.complete || named.is_none() {
+        if named.is_none() || (generated.complete && latin) {
             return Keymap {
                 text: generated.text,
-                notice: None,
+                notice: (!generated.complete)
+                    .then(|| format!("keyboard layout {klid}: some keys cannot be typed")),
             };
         }
     }
     match named {
-        Some(layout) => Keymap {
-            text: keymap_text(layout),
+        Some(name) => Keymap {
+            text: keymap_text(name),
             notice: None,
         },
         None => Keymap {
@@ -235,6 +239,37 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_layout_without_latin_letters_goes_by_name() {
+        let mut dump = generate::tests::recorded(include_str!("layout/fixtures/00000407.txt"));
+        for key in &mut dump.keys {
+            key.typed[generate::PLAIN] = generate::Typed::Text("й".to_owned());
+        }
+        let at = |klid: &str| {
+            keymap(&Layout {
+                klid: klid.to_owned(),
+                dump: dump.clone(),
+            })
+        };
+        assert_eq!(at("00000419").text, keymap_text("ru"));
+        assert!(at("a0000419").text.contains("replace key <AE01>"));
+    }
+
+    /// Nothing says what an unlisted layout loses, so the tab does.
+    #[test]
+    fn an_unlisted_layout_that_loses_keys_says_so() {
+        let mut dump = generate::tests::recorded(include_str!("layout/fixtures/0000043A.txt"));
+        dump.keys[1].typed[generate::PLAIN] = generate::Typed::Text("ab".to_owned());
+        let sent = keymap(&Layout {
+            klid: "0000043A".to_owned(),
+            dump,
+        });
+        assert_eq!(
+            sent.notice.as_deref(),
+            Some("keyboard layout 0000043A: some keys cannot be typed")
+        );
+    }
+
+    #[test]
     fn plain_us_goes_by_name_even_when_read() {
         let sent = keymap(&Layout {
             klid: "00000409".to_owned(),
@@ -256,7 +291,7 @@ mod tests {
         };
         assert_eq!(at("00000407").text, keymap_text("de"));
         let unlisted = at("a0000407");
-        assert_eq!(unlisted.notice, None);
+        assert!(unlisted.notice.is_some());
         assert!(unlisted.text.contains("replace key <AE01>"));
     }
 

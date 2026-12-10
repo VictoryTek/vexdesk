@@ -81,8 +81,8 @@ Gate per step: a probe command (extend `gliff-probe`) proves the step on a real 
 - **Each step goes through the Sol review, as in step 2.**
 
 1. **Keyboard layout.**
-   - Map the Windows layout to an XKB layout name and send `Hello.keymap` as short XKB text that names the layout (for example `pc+de`). The server's xkbcommon fills in the rest, so the protocol is unchanged.
-   - A Windows layout with no entry falls back to US, with one line saying so in the tab.
+   - Send `Hello.keymap` as XKB text written out from what the Windows layout types, or, for US, non-Latin and unreadable layouts, short text that names the layout (for example `pc+ru`). The server's xkbcommon fills in the rest, so the protocol is unchanged.
+   - A Windows layout with no entry that cannot be read falls back to US, with one line saying so in the tab.
    - Switching layout in a Session (Win+Space) sends the new one at once with the existing `Keymap` message.
 2. **4:4:4.** Offer `Dual420` first and `Single420` second in `ClientCaps.chroma`, and drop the check in `net.rs` that refuses anything but `Single420`. `gliff-sw`'s `Decoder::new(dual, ...)` already recombines the two streams. The server already adapts the stream to the link from the frame acks `vexdesk` sends, so the "adapts to the link" gap is expected to be false; check it on hardware. GPU decode on Windows (D3D11/DXVA) is deferred until the CPU cannot keep up at the resolution in use.
 3. **The shell.**
