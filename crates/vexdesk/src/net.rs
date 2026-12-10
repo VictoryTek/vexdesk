@@ -314,7 +314,7 @@ pub fn spawn(
     ui: Ui,
     input: UnboundedReceiver<ClientMsg>,
     clip: ClipLink,
-    layout: watch::Receiver<String>,
+    layout: watch::Receiver<layout::Layout>,
     screen: Option<String>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -425,7 +425,7 @@ async fn session<R, W>(
     ui: &Ui,
     mut input: UnboundedReceiver<ClientMsg>,
     mut clip: ClipLink,
-    mut layout: watch::Receiver<String>,
+    mut layout: watch::Receiver<layout::Layout>,
     // The screen named on the server's command line, if any.
     screen: Option<&str>,
 ) -> Result<()>
@@ -437,7 +437,7 @@ where
     let mut writer = Framed::new(wr);
 
     // Keys go by position; the keymap the server reads them with is the
-    // window's Windows layout, named in XKB. A switch from here on is sent
+    // window's Windows layout, in XKB. A switch from here on is sent
     // once the session is up.
     let mut keymap = layout::keymap(&layout.borrow_and_update());
     if keymap.notice.is_some() {
@@ -697,7 +697,7 @@ where
                 }
                 let next = layout::keymap(&layout.borrow_and_update());
                 if next.text != keymap.text {
-                    tracing::info!(layout = %*layout.borrow(), "keyboard layout switched");
+                    tracing::info!(layout = %layout.borrow().klid, "keyboard layout switched");
                     let msg = ClientMsg::Keymap { keymap: next.text.clone() };
                     let _ = out_tx.send((msg, Bytes::new()));
                 }

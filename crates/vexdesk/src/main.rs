@@ -404,7 +404,7 @@ struct App {
     /// on the first grab, as on Linux.
     capture_hinted: bool,
     /// The window's Windows keyboard layout, which the Sessions follow.
-    layout: watch::Sender<String>,
+    layout: watch::Sender<layout::Layout>,
 }
 
 impl App {
@@ -1028,14 +1028,10 @@ impl App {
     /// Tell the Sessions if the Windows keyboard layout has changed. Windows
     /// switches it on the window's thread, so it is read here.
     fn follow_layout(&self) {
-        let now = layout::current();
-        self.layout.send_if_modified(|klid| {
-            let changed = *klid != now;
-            if changed {
-                *klid = now;
-            }
-            changed
-        });
+        // Reading what a layout types takes many calls: only after a switch.
+        if self.layout.borrow().klid != layout::klid() {
+            self.layout.send_replace(layout::current());
+        }
     }
 
     /// Tell every Session's server the size the picture may fill, so a tab
