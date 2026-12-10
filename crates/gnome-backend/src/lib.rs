@@ -231,7 +231,7 @@ impl Backend for GnomeBackend {
                 width: m.width,
                 height: m.height,
                 scale: m.scale as f32,
-                transform: 0,
+                transform: m.transform as i32,
                 x: m.x,
                 y: m.y,
                 focused: m.primary,
@@ -414,12 +414,7 @@ impl Backend for GnomeBackend {
                 config.output
             )
         })?;
-        let m = held.monitor()?;
-        let scale = m.scale.max(0.5);
-        let extent = (
-            (f64::from(m.width) / scale).round().max(1.0) as u32,
-            (f64::from(m.height) / scale).round().max(1.0) as u32,
-        );
+        let extent = held.monitor()?.logical_size();
         let input = gnome_input::Input::new(held.session().input(), held.stream_path(), extent)
             .with_server_keymap(self.server_keymap.clone());
         // The layout the viewer said it has in its Hello.
