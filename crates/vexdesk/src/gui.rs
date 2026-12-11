@@ -626,7 +626,8 @@ fn update_prompt(ui: &mut egui::Ui, version: update::Version, action: &mut Optio
         .movable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ui.ctx(), |ui| {
-            ui.label("VexDesk closes to install it. Your tabs reconnect afterwards;");
+            ui.label("VexDesk closes to install it.");
+            ui.label("Your tabs reconnect afterwards.");
             ui.label("ssh may ask for passwords again.");
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
