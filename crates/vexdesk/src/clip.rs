@@ -443,8 +443,9 @@ impl Bridge {
         for id in ids {
             self.jobs.cancel(id);
         }
-        // After the jobs, so they end as cancelled by us.
-        self.transfers.abort_serving();
+        // After the jobs, so they end as cancelled by us. The Machine is told
+        // it was a cancel, so it does not report the paste as failed.
+        self.transfers.cancel_serving();
     }
 
     /// Run a paste as a job the tab can show and cancel.
@@ -575,7 +576,8 @@ impl Bridge {
                     return;
                 };
                 let Some(ticket) = self.send_file(*index) else {
-                    self.transfers.refuse(id);
+                    // The paste was cancelled: the Machine is told so.
+                    self.transfers.refuse_cancelled(id);
                     return;
                 };
                 let transfers = self.transfers.clone();
@@ -1801,7 +1803,7 @@ mod tests {
             };
             assert_eq!((id, last.state), (job, State::Cancelled));
             // The file being sent is aborted, and the next one is refused.
-            let aborted = |msg| matches!(msg, Some((ClipboardMsg::Abort { .. }, _)));
+            let aborted = |msg| matches!(msg, Some((ClipboardMsg::Cancel { .. }, _)));
             loop {
                 if aborted(out.recv().await) {
                     break;

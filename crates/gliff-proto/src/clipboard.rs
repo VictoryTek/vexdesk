@@ -115,6 +115,10 @@ pub enum ClipboardMsg {
     Ack { id: u32, received: u64 },
     /// Either side gives up on the transfer.
     Abort { id: u32 },
+    /// The sender's user cancelled the transfer: an `Abort` the other side
+    /// should not report as a failure. On the wire it is an `Abort` with its
+    /// optional `cancelled` field set, so an older peer reads a plain `Abort`.
+    Cancel { id: u32 },
 }
 
 /// The mime types worth advertising to the peer: real data types, minus the

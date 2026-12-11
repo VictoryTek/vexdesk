@@ -57,6 +57,8 @@ pub enum Event {
 pub enum TransferError {
     #[error("the peer aborted the transfer")]
     Aborted,
+    #[error("the peer cancelled the transfer")]
+    Cancelled,
     #[error("the peer went away")]
     PeerGone,
     #[error("no progress for {} s", IDLE_TIMEOUT.as_secs())]
@@ -266,20 +268,25 @@ impl Transfers {
                     self.abort_outgoing(id);
                 }
             }
-            ClipboardMsg::Abort { id } => {
-                let (outgoing, incoming) = {
-                    let mut inner = self.inner.borrow_mut();
-                    (inner.outgoing.remove(&id), inner.incoming.remove(&id))
-                };
-                if let Some(o) = outgoing {
-                    o.task.abort();
-                }
-                if let Some(i) = incoming {
-                    let _ = i.chunks.try_send(Chunk::Fail(TransferError::Aborted));
-                }
-            }
+            ClipboardMsg::Abort { id } => self.on_peer_end(id, TransferError::Aborted),
+            ClipboardMsg::Cancel { id } => self.on_peer_end(id, TransferError::Cancelled),
         }
         None
+    }
+
+    /// The peer ended transfer `id`: stop serving it, and fail a fetch of it
+    /// with `why`.
+    fn on_peer_end(&self, id: u32, why: TransferError) {
+        let (outgoing, incoming) = {
+            let mut inner = self.inner.borrow_mut();
+            (inner.outgoing.remove(&id), inner.incoming.remove(&id))
+        };
+        if let Some(o) = outgoing {
+            o.task.abort();
+        }
+        if let Some(i) = incoming {
+            let _ = i.chunks.try_send(Chunk::Fail(why));
+        }
     }
 
     fn on_data(
@@ -320,10 +327,14 @@ impl Transfers {
     }
 
     fn abort_outgoing(&self, id: u32) {
+        self.end_outgoing(id, ClipboardMsg::Abort { id });
+    }
+
+    fn end_outgoing(&self, id: u32, msg: ClipboardMsg) {
         let removed = self.inner.borrow_mut().outgoing.remove(&id);
         if let Some(o) = removed {
             o.task.abort();
-            self.send_later(ClipboardMsg::Abort { id });
+            self.send_later(msg);
         }
     }
 
@@ -333,6 +344,15 @@ impl Transfers {
         let ids: Vec<u32> = self.inner.borrow().outgoing.keys().copied().collect();
         for id in ids {
             self.abort_outgoing(id);
+        }
+    }
+
+    /// Stop every transfer we are serving because our user cancelled them,
+    /// and tell the peer so it does not report a failure.
+    pub fn cancel_serving(&self) {
+        let ids: Vec<u32> = self.inner.borrow().outgoing.keys().copied().collect();
+        for id in ids {
+            self.end_outgoing(id, ClipboardMsg::Cancel { id });
         }
     }
 
@@ -437,6 +457,11 @@ impl Transfers {
     /// Decline the peer's request `id`.
     pub fn refuse(&self, id: u32) {
         self.send_later(ClipboardMsg::Abort { id });
+    }
+
+    /// Decline the peer's request `id` because our user cancelled the paste.
+    pub fn refuse_cancelled(&self, id: u32) {
+        self.send_later(ClipboardMsg::Cancel { id });
     }
 
     /// Send the peer a message, e.g. an offer.
@@ -764,6 +789,78 @@ mod tests {
                 .await;
             assert!(matches!(r, Err(TransferError::Aborted)), "{r:?}");
             assert!(a.inner.borrow().incoming.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_paste_cancelled_after_data_is_cancelled() {
+        run(async {
+            tokio::time::pause();
+            let (a, b, _ae, be) = pair();
+            let reports = Rc::new(RefCell::new(Vec::new()));
+            let r = reports.clone();
+            let jobs = progress::Jobs::new(move |_, p| r.borrow_mut().push(p.state));
+            let a2 = a.clone();
+            jobs.run("x".into(), None, |meter| async move {
+                let sink = meter.wrap(MemorySink::default());
+                a2.fetch(ClipboardItem::Mime("x".into()), 0, sink, None)
+                    .await
+                    .map(|_| ())
+            });
+            let (tx, source) = mpsc::channel::<io::Result<Bytes>>(1);
+            tx.send(Ok(Bytes::from(vec![1u8; CHUNK]))).await.unwrap();
+            let id = loop {
+                if let Some(Event::Request { id, .. }) = be.borrow_mut().pop() {
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            };
+            b.serve(id, source);
+            while a
+                .inner
+                .borrow()
+                .incoming
+                .get(&id)
+                .is_none_or(|i| i.assembler.received == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+            // Long enough that the user sees the paste, so its end is shown.
+            tokio::time::sleep(progress::QUIET * 2).await;
+            b.cancel_serving();
+            tokio::time::sleep(progress::QUIET / 2).await;
+            let got = reports.borrow();
+            assert!(
+                matches!(got.last(), Some(progress::State::Cancelled)),
+                "{got:?}"
+            );
+            drop(tx);
+        });
+    }
+
+    #[test]
+    fn a_request_refused_as_cancelled_ends_the_fetch_as_cancelled() {
+        run(async {
+            let (a, b, _ae, be) = pair();
+            tokio::task::spawn_local(async move {
+                loop {
+                    let req = be.borrow_mut().pop();
+                    if let Some(Event::Request { id, .. }) = req {
+                        b.refuse_cancelled(id);
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+            let r = a
+                .fetch(
+                    ClipboardItem::Mime("x".into()),
+                    0,
+                    MemorySink::default(),
+                    None,
+                )
+                .await;
+            assert!(matches!(r, Err(TransferError::Cancelled)), "{r:?}");
         });
     }
 

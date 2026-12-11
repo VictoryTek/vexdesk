@@ -73,7 +73,7 @@ Gate per step: a probe command (extend `gliff-probe`) proves the step on a real 
 - **Rules for upstream-owned files.**
   - New code goes only in fork-owned files: `crates/vexdesk/**`, `packaging/windows/` (the WiX source) and `.github/workflows/windows.yml`.
   - An upstream-owned file changes only for a small portability fix in a crate both platforms share (`gliff-proto`, `gliff-transport`, `gliff-sw`). Each fix gets a row in the table under "Rule: keep upstream files in sync-able shape", and is logged there only. No upstream pull request is opened or drafted.
-  - No protocol changes. The keyboard layout goes as XKB text, and passwords go through `SSH_ASKPASS`.
+  - No protocol changes, except one backward-compatible field (#126). The keyboard layout goes as XKB text, and passwords go through `SSH_ASKPASS`.
   - Checked 2026-11-27: `main` already holds upstream's latest release (gliff 0.4.3, 2026-11-12), so nothing is waiting to merge. The only upstream code these steps are expected to touch is `crates/gliff-transport/src/clipboard/*` (step 5), which upstream changed a lot in September and October. `Cargo.lock` changes in every step and is regenerated, not merged by hand.
 - **UI toolkit: egui, inside our own winit loop** (`egui-winit` and `egui-wgpu`, not `eframe`). The shortcut grab must see Super and Alt+Tab first, and `eframe` owns the event loop. The video becomes a wgpu texture. The window code is rewritten; the video, input and clipboard code stays.
 - **Icon:** a placeholder VexDesk monogram, made as an SVG plus a multi-size `.ico` in `crates/vexdesk/assets/`, replaceable at any time. Nothing from upstream's `pkgbuild/gliff.svg` is used.
@@ -129,6 +129,9 @@ Upstream files edited so far:
 | `crates/gliff-vk/src/device.rs` | one new public function `Gpu::dmabuf_modifiers` (about 40 lines, nothing else touched; approved 2026-11-19) | PipeWire's producer picks the modifier, so the consumer must offer the list Vulkan can import; `modifier_properties` is crate-private |
 | `.github/actions/setup/action.yml` | two words added to the pacman package list: `pipewire clang` (approved 2026-11-19, additive only) | CI builds in an Arch container; `gnome-capture` needs libpipewire, and its bindgen needs clang, so CI could not compile the workspace without them |
 | `crates/gliff-transport/src/clipboard/files.rs` | `walk` joins path components with `/` instead of `Path::to_str`; one `cfg_attr` for an unused `mut` on non-unix (2026-11-25; Sol round 1 approved) | on Windows the wire path came out as `photos\a.txt`, while the wire format uses `/`; found by M7 step 0 |
+| `crates/gliff-proto/src/msg.rs`, `crates/gliff-proto/src/clipboard.rs` | `ClipboardAbort` gains an optional `#[n(1)] cancelled`; new `ClipboardMsg::Cancel` maps to an Abort with it set (approved 2026-12-11, #126) | the Machine can tell a cancelled paste from a cut-off one; older peers read a plain Abort |
+| `crates/gliff-transport/src/clipboard/mod.rs`, `progress.rs` | `TransferError::Cancelled`, `cancel_serving`, `refuse_cancelled`; a Cancelled fetch ends as `State::Cancelled` (approved 2026-12-11, #126) | same |
+| `crates/gliff-probe/src/main.rs` | the new field in one struct literal (approved 2026-12-11, #126) | compile fallout |
 | `crates/gliff-server/src/notify.rs` | on `gnome-shell`, a shown paste's notification is not updated until it ends (approved 2026-12-11, #122) | GNOME shows every replaced notification as a new banner with sound |
 | `Cargo.lock` | generated | follows the lines above |
 
