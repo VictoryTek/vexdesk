@@ -33,8 +33,8 @@ pub enum Hold {
     Unlock,
 }
 
-pub fn decide(locked: bool, live_holders: usize) -> Hold {
-    match (locked, live_holders) {
+pub fn decide(locked: bool, holders: usize) -> Hold {
+    match (locked, holders) {
         (true, _) => Hold::Unlock,
         (false, 0) => Hold::Nothing,
         (false, _) => Hold::Join,
@@ -113,20 +113,34 @@ impl Registry {
         }
     }
 
-    /// How many registered servers are running. The others are removed.
-    pub fn live_count(&self, is_live: impl Fn(u32, u64) -> bool) -> io::Result<usize> {
+    /// How many servers are registered, running or not. One that has gone and
+    /// is still here has a watcher that has yet to lock the screen.
+    pub fn holders(&self) -> io::Result<usize> {
+        Ok(self.pids()?.len())
+    }
+
+    fn pids(&self) -> io::Result<Vec<u32>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut live = 0;
+        let mut pids = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
-            let start = std::fs::read_to_string(entry.path())
+            // Other names are the lock file and half-written entries.
+            if let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+
+    /// How many registered servers are running. The others are removed, so
+    /// only a watcher, which locks when none are left, may ask.
+    pub fn live_count(&self, is_live: impl Fn(u32, u64) -> bool) -> io::Result<usize> {
+        let mut live = 0;
+        for pid in self.pids()? {
+            let start = std::fs::read_to_string(self.dir.join(pid.to_string()))
                 .ok()
                 .and_then(|s| s.trim().parse().ok());
             if start.is_some_and(|start| is_live(pid, start)) {
@@ -308,6 +322,21 @@ mod tests {
         thread.join().unwrap();
         // The file it locks is not counted as a server.
         assert_eq!(Registry::at(&dir).live_count(|_, _| true).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_servers_relock_is_taken_over_by_the_next() {
+        let dir = temp("pending");
+        let reg = Registry::at(&dir);
+        assert_eq!(reg.holders().unwrap(), 0);
+        // Its watcher has not got to it yet, so the screen is still unlocked.
+        reg.add(10, 100).unwrap();
+        assert_eq!(decide(false, reg.holders().unwrap()), Hold::Join);
+        // The next server registers; the old watcher then does not lock.
+        reg.add(11, 110).unwrap();
+        reg.remove(10).unwrap();
+        assert!(!should_lock(reg.live_count(|pid, _| pid == 11).unwrap()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

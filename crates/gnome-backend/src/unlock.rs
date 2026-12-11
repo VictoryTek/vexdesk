@@ -63,10 +63,7 @@ fn hold(desktop: &GraphicalSession) -> Result<(Logind, Hold)> {
     let registry = Registry::at(&dir);
     // Until our watcher runs, no other watcher may count us and then not lock.
     let _exclusive = registry.exclusive().context("lock the unlock registry")?;
-    let hold = lock::decide(
-        logind.is_locked(&desktop.id)?,
-        registry.live_count(lock::is_running)?,
-    );
+    let hold = lock::decide(logind.is_locked(&desktop.id)?, registry.holders()?);
     if hold == Hold::Nothing {
         return Ok((logind, hold));
     }
