@@ -23,6 +23,7 @@
 //! pipeline by itself.
 
 mod forward;
+mod unlock;
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -148,6 +149,8 @@ impl GnomeBackend {
         let conn = mutter::connect(&desktop.bus_address)?;
         let (rd, sc) = mutter::versions(&conn)?;
         tracing::info!(remote_desktop = rd, screen_cast = sc, "GNOME session found");
+        // A locked screen refuses every session, so this comes first.
+        unlock::prepare(&desktop).context("unlock the screen")?;
         let default_node = std::env::var_os("GLIFF_RENDER_NODE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(hypr_capture::DEFAULT_RENDER_NODE));

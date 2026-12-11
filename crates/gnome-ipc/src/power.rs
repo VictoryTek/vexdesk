@@ -6,12 +6,15 @@
 //! needs two things: [`wake`] the screen before a session is created, and an
 //! [`IdleInhibitor`] held while it runs so the idle timer never fires.
 //!
-//! A screen that is really locked is not handled: waking it would need the
-//! user's password.
+//! A screen that is really locked is never woken: Shell takes the lock screen
+//! down for `SetActive(false)` without asking for a password. Unlocking is
+//! [`crate::lock`]'s, which also locks again.
 
 use anyhow::{Context, Result};
 use zbus::blocking::Connection;
 
+use crate::discover;
+use crate::lock::Logind;
 use crate::mutter::{connect, proxy, Closing};
 
 const SCREENSAVER: &str = "org.gnome.ScreenSaver";
@@ -37,11 +40,18 @@ pub fn blank(conn: &Connection) -> Result<()> {
         .context("ScreenSaver.SetActive(true)")
 }
 
-/// Switch the screen saver off if it is on, and wait until the shell says it
-/// is off (the unblank animation takes up to about a second on a real
-/// display). Returns whether it was on.
+fn may_wake(blanked: bool, locked: bool) -> bool {
+    blanked && !locked
+}
+
+/// Switch the screen saver off if it is on and the screen is not locked, and
+/// wait until the shell says it is off (the unblank animation takes up to
+/// about a second on a real display). Returns whether it was switched off.
 pub fn wake(conn: &Connection) -> Result<bool> {
-    if !is_blanked(conn)? {
+    let blanked = is_blanked(conn)?;
+    // Only a blanked screen is worth asking logind about.
+    let locked = blanked && Logind::connect()?.is_locked(&discover::find()?.id)?;
+    if !may_wake(blanked, locked) {
         return Ok(false);
     }
     proxy(conn, SCREENSAVER, SCREENSAVER_PATH, SCREENSAVER)?
@@ -84,5 +94,19 @@ impl Drop for IdleInhibitor {
         if let Ok(p) = proxy(&self.conn, SESSION, SESSION_PATH, SESSION) {
             let _ = p.call::<_, _, ()>("Uninhibit", &(self.cookie,));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_blanked_screen_that_is_not_locked_is_woken() {
+        assert!(may_wake(true, false));
+        // SetActive(false) takes the lock screen down with no password.
+        assert!(!may_wake(true, true));
+        assert!(!may_wake(false, false));
+        assert!(!may_wake(false, true));
     }
 }

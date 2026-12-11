@@ -9,6 +9,7 @@
 pub mod clipboard;
 pub mod discover;
 pub mod input;
+pub mod lock;
 pub mod mutter;
 pub mod power;
 
