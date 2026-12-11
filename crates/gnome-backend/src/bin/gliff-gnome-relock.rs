@@ -30,7 +30,7 @@ fn main() -> Result<()> {
         .map_err(|e| eprintln!("cannot lock the unlock registry: {e}"));
     // When the others cannot be counted, locking is the safe side.
     let left = registry
-        .remove(pid)
+        .remove(pid, start)
         .and_then(|()| registry.live_count(lock::is_running))
         .unwrap_or_else(|e| {
             eprintln!("cannot read the unlock registry: {e}");

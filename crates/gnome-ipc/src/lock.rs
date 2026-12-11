@@ -78,8 +78,8 @@ pub fn is_running(pid: u32, start: u64) -> bool {
     start_time(pid) == Some(start)
 }
 
-/// The servers that keep the screen unlocked: a file per server, named by its
-/// pid and holding its start time.
+/// The servers that keep the screen unlocked: an empty file per server, named
+/// `<pid>-<start time>`.
 pub struct Registry {
     dir: PathBuf,
 }
@@ -98,16 +98,18 @@ impl Registry {
         Ok(file)
     }
 
-    pub fn add(&self, pid: u32, start: u64) -> io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        // Renamed into place, so nobody reads half a file and drops it.
-        let part = self.dir.join(format!(".{pid}"));
-        std::fs::write(&part, start.to_string())?;
-        std::fs::rename(part, self.dir.join(pid.to_string()))
+    fn entry(&self, pid: u32, start: u64) -> PathBuf {
+        self.dir.join(format!("{pid}-{start}"))
     }
 
-    pub fn remove(&self, pid: u32) -> io::Result<()> {
-        match std::fs::remove_file(self.dir.join(pid.to_string())) {
+    pub fn add(&self, pid: u32, start: u64) -> io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::File::create(self.entry(pid, start))?;
+        Ok(())
+    }
+
+    pub fn remove(&self, pid: u32, start: u64) -> io::Result<()> {
+        match std::fs::remove_file(self.entry(pid, start)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
@@ -116,37 +118,36 @@ impl Registry {
     /// How many servers are registered, running or not. One that has gone and
     /// is still here has a watcher that has yet to lock the screen.
     pub fn holders(&self) -> io::Result<usize> {
-        Ok(self.pids()?.len())
+        Ok(self.entries()?.len())
     }
 
-    fn pids(&self) -> io::Result<Vec<u32>> {
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
+    fn entries(&self) -> io::Result<Vec<(u32, u64)>> {
+        let files = match std::fs::read_dir(&self.dir) {
+            Ok(files) => files,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut pids = Vec::new();
-        for entry in entries {
-            // Other names are the lock file and half-written entries.
-            if let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) {
-                pids.push(pid);
-            }
+        let mut entries = Vec::new();
+        for file in files {
+            // Any other name is not a server: the lock file.
+            let entry = file?.file_name().to_str().and_then(|name| {
+                let (pid, start) = name.split_once('-')?;
+                Some((pid.parse().ok()?, start.parse().ok()?))
+            });
+            entries.extend(entry);
         }
-        Ok(pids)
+        Ok(entries)
     }
 
     /// How many registered servers are running. The others are removed, so
     /// only a watcher, which locks when none are left, may ask.
     pub fn live_count(&self, is_live: impl Fn(u32, u64) -> bool) -> io::Result<usize> {
         let mut live = 0;
-        for pid in self.pids()? {
-            let start = std::fs::read_to_string(self.dir.join(pid.to_string()))
-                .ok()
-                .and_then(|s| s.trim().parse().ok());
-            if start.is_some_and(|start| is_live(pid, start)) {
+        for (pid, start) in self.entries()? {
+            if is_live(pid, start) {
                 live += 1;
             } else {
-                self.remove(pid)?;
+                self.remove(pid, start)?;
             }
         }
         Ok(live)
@@ -299,9 +300,9 @@ mod tests {
         reg.add(10, 100).unwrap();
         reg.add(11, 110).unwrap();
         assert_eq!(reg.live_count(all).unwrap(), 2);
-        reg.remove(10).unwrap();
+        reg.remove(10, 100).unwrap();
         // Removing twice is not an error.
-        reg.remove(10).unwrap();
+        reg.remove(10, 100).unwrap();
         assert_eq!(reg.live_count(all).unwrap(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -335,8 +336,24 @@ mod tests {
         assert_eq!(decide(false, reg.holders().unwrap()), Hold::Join);
         // The next server registers; the old watcher then does not lock.
         reg.add(11, 110).unwrap();
-        reg.remove(10).unwrap();
+        reg.remove(10, 100).unwrap();
         assert!(!should_lock(reg.live_count(|pid, _| pid == 11).unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reused_pid_is_another_server() {
+        let dir = temp("reused");
+        let reg = Registry::at(&dir);
+        reg.add(10, 100).unwrap();
+        // The next server got the same pid before the first one's watcher ran.
+        reg.add(10, 200).unwrap();
+        reg.remove(10, 100).unwrap();
+        assert_eq!(
+            reg.live_count(|pid, start| (pid, start) == (10, 200))
+                .unwrap(),
+            1
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

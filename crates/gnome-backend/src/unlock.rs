@@ -73,7 +73,7 @@ fn hold(desktop: &GraphicalSession) -> Result<(Logind, Hold)> {
         .add(pid, start)
         .context("register for the unlock")?;
     if let Err(e) = start_watcher(desktop, pid, start, &dir) {
-        let _ = registry.remove(pid);
+        let _ = registry.remove(pid, start);
         return Err(e);
     }
     Ok((logind, hold))
