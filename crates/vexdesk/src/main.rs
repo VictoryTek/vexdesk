@@ -31,6 +31,7 @@ mod log;
 mod machines;
 mod net;
 mod ssh;
+mod touch;
 mod view;
 
 use std::collections::{BTreeMap, HashSet};
@@ -52,7 +53,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
@@ -196,6 +197,7 @@ fn run() -> anyhow::Result<ExitCode> {
         pressed: HashSet::new(),
         kept: HashSet::new(),
         wheel: (0, 0),
+        finger: touch::Finger::default(),
         resize_due: None,
         usage: None,
         failed: false,
@@ -389,6 +391,8 @@ struct App {
     kept: HashSet<u32>,
     /// Wheel travel short of a whole notch, across and down (see `notches`).
     wheel: (i32, i32),
+    /// The finger on a touch screen that is the pointer.
+    finger: touch::Finger,
     resize_due: Option<Instant>,
     /// What the command line was missing, shown instead of everything else.
     usage: Option<String>,
@@ -1261,40 +1265,22 @@ impl ApplicationHandler<AppEvent> for App {
                 self.grab.set_active(false);
                 self.release_keys();
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let was_over = self.cursor.map(|p| self.to_remote(p).is_some());
-                self.cursor = Some(position);
-                let remote = self.to_remote(position);
-                if let Some((x, y)) = remote {
-                    self.send(ClientMsg::PointerMotion { x, y });
-                }
-                if needs_new_look(was_over, remote.is_some()) {
-                    self.show_cursor_at(Some(position));
-                }
-            }
+            WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
             WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                let remote = self.cursor.and_then(|p| self.to_remote(p));
-                if !self.on_session() {
-                    return;
+                self.pointer_button(button, state == ElementState::Pressed);
+            }
+            // The finger is the mouse's left button, wherever it is. egui
+            // reads touches for the tab bar and the paste box itself.
+            WindowEvent::Touch(touch) => {
+                if let Some(act) = self.finger.on(touch.id, touch.phase) {
+                    self.pointer_moved(touch.location);
+                    match act {
+                        touch::Act::Press => self.pointer_button(MouseButton::Left, true),
+                        touch::Act::Move => {}
+                        touch::Act::Release => self.pointer_button(MouseButton::Left, false),
+                    }
                 }
-                let code = keys::evdev_button(button);
-                if !forward_button(&mut self.kept, code, pressed, remote.is_some()) {
-                    return;
-                }
-                if pressed && self.released {
-                    self.released = false;
-                    self.grab_if_ready();
-                }
-                let Some(button) = code else {
-                    return;
-                };
-                // The pointer may not have moved since the window opened.
-                if let Some((x, y)) = remote {
-                    self.send(ClientMsg::PointerMotion { x, y });
-                }
-                self.send(ClientMsg::PointerButton { button, pressed });
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 if self.cursor.and_then(|p| self.to_remote(p)).is_some() {
@@ -1398,6 +1384,42 @@ impl ApplicationHandler<AppEvent> for App {
 }
 
 impl App {
+    fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
+        let was_over = self.cursor.map(|p| self.to_remote(p).is_some());
+        self.cursor = Some(position);
+        let remote = self.to_remote(position);
+        if let Some((x, y)) = remote {
+            self.send(ClientMsg::PointerMotion { x, y });
+        }
+        if needs_new_look(was_over, remote.is_some()) {
+            self.show_cursor_at(Some(position));
+        }
+    }
+
+    /// A press or release of `button` where the pointer is.
+    fn pointer_button(&mut self, button: MouseButton, pressed: bool) {
+        let remote = self.cursor.and_then(|p| self.to_remote(p));
+        if !self.on_session() {
+            return;
+        }
+        let code = keys::evdev_button(button);
+        if !forward_button(&mut self.kept, code, pressed, remote.is_some()) {
+            return;
+        }
+        if pressed && self.released {
+            self.released = false;
+            self.grab_if_ready();
+        }
+        let Some(button) = code else {
+            return;
+        };
+        // The pointer may not have moved since the window opened.
+        if let Some((x, y)) = remote {
+            self.send(ClientMsg::PointerMotion { x, y });
+        }
+        self.send(ClientMsg::PointerButton { button, pressed });
+    }
+
     fn scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
         let (dx, dy, discrete) = travel(&mut self.wheel, delta);
         let stop = phase == TouchPhase::Ended;
