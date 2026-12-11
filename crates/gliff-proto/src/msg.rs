@@ -295,6 +295,10 @@ pub enum ClientMsg {
     ClipboardAbort {
         #[n(0)]
         id: u32,
+        /// The sender's user cancelled it (`ClipboardMsg::Cancel`); absent
+        /// from older peers, which read a plain abort.
+        #[n(1)]
+        cancelled: Option<bool>,
     },
     /// The local keymap changed since `Hello`; XKB text as in its `keymap`.
     #[n(15)]
@@ -477,6 +481,10 @@ pub enum ServerMsg {
     ClipboardAbort {
         #[n(0)]
         id: u32,
+        /// The sender's user cancelled it (`ClipboardMsg::Cancel`); absent
+        /// from older peers, which read a plain abort.
+        #[n(1)]
+        cancelled: Option<bool>,
     },
     /// Sent right after HelloAck; the client answers with `ClientMsg::Pong`
     /// ahead of anything else, seeding the server's round-trip estimate
@@ -560,7 +568,14 @@ macro_rules! clipboard_bridge {
                         done,
                     },
                     ClipboardMsg::Ack { id, received } => $msg::ClipboardAck { id, received },
-                    ClipboardMsg::Abort { id } => $msg::ClipboardAbort { id },
+                    ClipboardMsg::Abort { id } => $msg::ClipboardAbort {
+                        id,
+                        cancelled: None,
+                    },
+                    ClipboardMsg::Cancel { id } => $msg::ClipboardAbort {
+                        id,
+                        cancelled: Some(true),
+                    },
                 }
             }
         }
@@ -595,7 +610,11 @@ macro_rules! clipboard_bridge {
                         done,
                     },
                     $msg::ClipboardAck { id, received } => ClipboardMsg::Ack { id, received },
-                    $msg::ClipboardAbort { id } => ClipboardMsg::Abort { id },
+                    $msg::ClipboardAbort {
+                        id,
+                        cancelled: Some(true),
+                    } => ClipboardMsg::Cancel { id },
+                    $msg::ClipboardAbort { id, .. } => ClipboardMsg::Abort { id },
                     other => return Err(other),
                 })
             }
@@ -697,6 +716,7 @@ mod tests {
                 received: 13,
             },
             ClipboardMsg::Abort { id: 7 },
+            ClipboardMsg::Cancel { id: 7 },
         ];
         for m in msgs {
             let c = ClientMsg::from(m.clone());
@@ -1052,6 +1072,34 @@ mod tests {
             panic!("not a clipboard offer");
         };
         assert_eq!(seen_server, None);
+    }
+
+    #[test]
+    fn an_abort_from_an_older_peer_is_no_cancel() {
+        // [14, [7]] and [11, [7]]: aborts from before `cancelled`.
+        let old = [0x82, 0x0e, 0x81, 0x07];
+        let m: ClientMsg = minicbor::decode(&old).unwrap();
+        assert_eq!(m.into_clipboard(), Ok(ClipboardMsg::Abort { id: 7 }));
+        let old = [0x82, 0x0b, 0x81, 0x07];
+        let m: ServerMsg = minicbor::decode(&old).unwrap();
+        assert_eq!(m.into_clipboard(), Ok(ClipboardMsg::Abort { id: 7 }));
+    }
+
+    #[test]
+    fn a_cancel_is_an_abort_with_the_flag_set() {
+        // [14, [7, true]]: an older peer decodes the first field and stops.
+        let c = ClientMsg::from(ClipboardMsg::Cancel { id: 7 });
+        assert_eq!(
+            minicbor::to_vec(&c).unwrap(),
+            [0x82, 0x0e, 0x82, 0x07, 0xf5]
+        );
+        let s = ServerMsg::from(ClipboardMsg::Cancel { id: 7 });
+        assert_eq!(
+            minicbor::to_vec(&s).unwrap(),
+            [0x82, 0x0b, 0x82, 0x07, 0xf5]
+        );
+        let m: ClientMsg = minicbor::decode(&[0x82, 0x0e, 0x82, 0x07, 0xf4]).unwrap();
+        assert_eq!(m.into_clipboard(), Ok(ClipboardMsg::Abort { id: 7 }));
     }
 
     /// The shape every new field takes: an optional enum appended last.

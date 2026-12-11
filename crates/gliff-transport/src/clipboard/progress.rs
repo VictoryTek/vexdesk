@@ -208,6 +208,9 @@ impl Jobs {
             // The peer refused before anything reached the sink, almost always
             // because its offer changed under the request: nothing was pasted.
             Err(TransferError::Aborted) if job.meter.get() == 0 => State::Cancelled,
+            // The peer's user pressed Cancel: stopped on purpose, even with
+            // data in.
+            Err(TransferError::Cancelled) => State::Cancelled,
             Err(e) if e.is_abandoned() => {
                 tracing::debug!(id, error = %e, "paste given up");
                 State::Cancelled

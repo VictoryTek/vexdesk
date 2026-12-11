@@ -315,7 +315,7 @@ impl Client {
                 let at = self.seen.acks.entry(*id).or_default();
                 *at = (*at).max(*received);
             }
-            ServerMsg::ClipboardAbort { id } => {
+            ServerMsg::ClipboardAbort { id, .. } => {
                 self.seen.aborted.insert(*id);
             }
             ServerMsg::StreamConfig {
@@ -1184,7 +1184,13 @@ impl Client {
             self.step(Duration::from_millis(50)).await?;
             while let Some((id, _serial, item)) = self.seen.requests.pop() {
                 let Some(data) = give(&item) else {
-                    let _ = self.wr.write_msg(&ClientMsg::ClipboardAbort { id }).await;
+                    let _ = self
+                        .wr
+                        .write_msg(&ClientMsg::ClipboardAbort {
+                            id,
+                            cancelled: None,
+                        })
+                        .await;
                     continue;
                 };
                 self.send_chunks(id, &data).await?;
