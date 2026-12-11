@@ -98,6 +98,17 @@ pub enum Kind {
     Html,
 }
 
+impl Kind {
+    /// The kind's type on the wire.
+    fn mime(self) -> &'static str {
+        match self {
+            Kind::Text => TEXT_MIME,
+            Kind::Image => PNG_MIME,
+            Kind::Html => HTML_MIME,
+        }
+    }
+}
+
 /// The remote's content, fetched for a paste.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pasted {
@@ -273,20 +284,33 @@ struct RemoteOffer {
 /// and the stream.
 type FileRead = (u32, u64, mpsc::Sender<Option<Bytes>>);
 
-/// The job of the Machine's paste of our files.
-struct Sending {
-    job: u32,
-    /// Takes the next file the Machine asks for: its index, and the end of
-    /// its serve.
-    files: mpsc::UnboundedSender<(u32, oneshot::Receiver<()>)>,
-    meter: Meter,
+/// The Machine's paste of our files.
+#[derive(Default)]
+enum FilePaste {
+    #[default]
+    None,
+    /// Its job, which may have ended since.
+    Job {
+        job: u32,
+        /// Takes the next file the Machine asks for: its index, and the end
+        /// of its serve.
+        files: mpsc::UnboundedSender<(u32, ServeEnd)>,
+        meter: Meter,
+    },
+    /// Cancelled, so it does not go on with its next file. A new paste, which
+    /// starts at the first one, ends this.
+    Stopped,
 }
 
+/// Told how a serve ended: all of it sent, or a failed read. Dropped with
+/// neither, the serve was cut off.
+type ServeEnd = oneshot::Receiver<io::Result<()>>;
+
 /// What one serve to the Machine tells its paste's job: the bytes gone out,
-/// and that all of them did. Dropped before that, the serve was cut off.
+/// and its [`ServeEnd`].
 struct Ticket {
     meter: Meter,
-    whole: oneshot::Sender<()>,
+    end: oneshot::Sender<io::Result<()>>,
 }
 
 impl Ticket {
@@ -294,7 +318,7 @@ impl Ticket {
         Sent {
             source,
             meter: self.meter,
-            whole: Some(self.whole),
+            end: Some(self.end),
         }
     }
 }
@@ -303,31 +327,37 @@ impl Ticket {
 struct Sent<S> {
     source: S,
     meter: Meter,
-    whole: Option<oneshot::Sender<()>>,
+    end: Option<oneshot::Sender<io::Result<()>>>,
 }
 
 impl<S: ChunkSource> ChunkSource for Sent<S> {
     async fn next(&mut self) -> io::Result<Option<Bytes>> {
-        let chunk = self.source.next().await?;
-        match &chunk {
-            Some(bytes) => self.meter.add(bytes.len() as u64),
-            None => {
-                if let Some(whole) = self.whole.take() {
-                    let _ = whole.send(());
-                }
+        let chunk = self.source.next().await;
+        let end = match &chunk {
+            Ok(Some(bytes)) => {
+                self.meter.add(bytes.len() as u64);
+                None
+            }
+            Ok(None) => Some(Ok(())),
+            // The engine only logs the error, so the job gets its own copy.
+            Err(e) => Some(Err(io::Error::new(e.kind(), e.to_string()))),
+        };
+        if let Some(end) = end {
+            if let Some(tx) = self.end.take() {
+                let _ = tx.send(end);
             }
         }
-        Ok(chunk)
+        chunk
     }
 }
 
-/// How a serve ended: true with everything sent. A serve cut off, by the
-/// Machine or by a new copy here, gives the paste up.
-async fn sent(whole: oneshot::Receiver<()>) -> Result<bool, TransferError> {
-    whole
-        .await
-        .map(|()| true)
-        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe).into())
+/// True once a serve sent everything. One cut off, by the Machine or by a new
+/// copy here, gives the paste up; a failed read fails it.
+async fn served(end: ServeEnd) -> Result<bool, TransferError> {
+    match end.await {
+        Ok(read) => Ok(read.map(|()| true)?),
+        Err(_) => Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
+    }
 }
 
 /// The session's half: runs the transfer engine for the clipboard thread.
@@ -352,11 +382,7 @@ pub struct Bridge {
     /// The Machine is on screen. Only then is the local clipboard offered
     /// to it, and its copies put on the local one, as the Linux Viewer does.
     shown: Cell<bool>,
-    /// The Machine's paste of our files, while there is one.
-    sending: RefCell<Option<Sending>>,
-    /// Set by a Cancel of that paste, so it does not go on with its next
-    /// file. A new paste, which starts at the first one, clears it.
-    stopped: Cell<bool>,
+    sending: RefCell<FilePaste>,
     /// Pastes in progress, either way, reported to the Machine's tab.
     jobs: Jobs,
     /// The jobs started and not yet ended, which Cancel stops: all of them,
@@ -382,8 +408,7 @@ impl Bridge {
             last_serial: Cell::new(0),
             remote: RefCell::new(None),
             shown: Cell::new(shown),
-            sending: RefCell::new(None),
-            stopped: Cell::new(false),
+            sending: RefCell::default(),
             jobs: Jobs::new(report),
             running: Rc::default(),
         })
@@ -398,11 +423,11 @@ impl Bridge {
                 offer.refusing.store(true, Ordering::SeqCst);
             }
         }
-        if let Some(sending) = self.sending.borrow_mut().take() {
-            if self.running.borrow().contains(&sending.job) {
-                self.stopped.set(true);
-            }
+        let mut sending = self.sending.borrow_mut();
+        if matches!(&*sending, FilePaste::Job { job, .. } if self.running.borrow().contains(job)) {
+            *sending = FilePaste::Stopped;
         }
+        drop(sending);
         let ids: Vec<u32> = self.running.borrow_mut().drain().collect();
         for id in ids {
             self.jobs.cancel(id);
@@ -460,8 +485,7 @@ impl Bridge {
         self.local_serial.set(None);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.transfers.abort_serving();
-        self.sending.replace(None);
-        self.stopped.set(false);
+        self.sending.take();
     }
 
     pub fn on_peer(&self, msg: ClipboardMsg, payload: Bytes) {
@@ -576,11 +600,7 @@ impl Bridge {
             self.transfers.refuse(id);
             return;
         }
-        let ticket = self.send_item(match kind {
-            Kind::Text => TEXT_MIME,
-            Kind::Image => PNG_MIME,
-            Kind::Html => HTML_MIME,
-        });
+        let ticket = self.send_item(kind.mime());
         let transfers = self.transfers.clone();
         let current = self.local_serial.clone();
         tokio::task::spawn_local(async move {
@@ -605,13 +625,13 @@ impl Bridge {
 
     /// The job of a paste on the Machine of one item that is not a file.
     fn send_item(&self, mime: &str) -> Ticket {
-        let (whole, end) = oneshot::channel();
+        let (end, ended) = oneshot::channel();
         let mut meter = Meter::default();
         self.run_job(describe_mime(mime), None, |m| {
             meter = m;
-            async move { sent(end).await.map(drop) }
+            async move { served(ended).await.map(drop) }
         });
-        Ticket { meter, whole }
+        Ticket { meter, end }
     }
 
     /// Count file `index` into the job of the Machine's paste of our files,
@@ -619,19 +639,18 @@ impl Bridge {
     fn send_file(&self, index: u32) -> Option<Ticket> {
         let local = self.local_files.borrow();
         let first = local.entries.iter().position(|f| !f.dir);
-        if self.stopped.get() && first != Some(index as usize) {
+        let mut sending = self.sending.borrow_mut();
+        if matches!(*sending, FilePaste::Stopped) && first != Some(index as usize) {
             return None;
         }
-        self.stopped.set(false);
-        let (whole, end) = oneshot::channel();
-        let mut file = (index, end);
-        let mut sending = self.sending.borrow_mut();
-        if let Some(s) = sending.as_ref() {
-            if self.running.borrow().contains(&s.job) {
-                match s.files.send(file) {
+        let (end, ended) = oneshot::channel();
+        let mut file = (index, ended);
+        if let FilePaste::Job { job, files, meter } = &*sending {
+            if self.running.borrow().contains(job) {
+                match files.send(file) {
                     Ok(()) => {
-                        let meter = s.meter.clone();
-                        return Some(Ticket { meter, whole });
+                        let meter = meter.clone();
+                        return Some(Ticket { meter, end });
                     }
                     Err(mpsc::error::SendError(f)) => file = f,
                 }
@@ -644,14 +663,14 @@ impl Bridge {
         let mut meter = Meter::default();
         let job = self.run_job(label, total, |m| {
             meter = m;
-            one_paste(wanted, rx, |(index, end)| (index, sent(end)))
+            files_paste(wanted, rx, |(index, ended)| (index, served(ended)))
         });
-        *sending = Some(Sending {
+        *sending = FilePaste::Job {
             job,
             files,
             meter: meter.clone(),
-        });
-        Some(Ticket { meter, whole })
+        };
+        Some(Ticket { meter, end })
     }
 
     /// Offer what the local clipboard holds, or withdraw the offer,
@@ -793,7 +812,7 @@ impl Bridge {
         let wanted = offer.files.iter().filter(|f| !f.dir).count();
         let transfers = self.transfers.clone();
         let id = self.run_job(label, total, |meter| {
-            one_paste(wanted, rx, move |(index, size, chunks)| {
+            files_paste(wanted, rx, move |(index, size, chunks)| {
                 let meter = meter.clone();
                 let fetch = read_file(transfers.clone(), serial, index, size, chunks, meter);
                 (index, fetch)
@@ -873,7 +892,7 @@ impl Bridge {
 /// file of the offer did, or when none is crossing and none is opened for a
 /// while (Explorer may skip some, or stop). A failure fails the paste; a
 /// reader that lets go (Explorer's own Cancel) does not.
-async fn one_paste<R, F>(
+async fn files_paste<R, F>(
     wanted: usize,
     mut reads: mpsc::UnboundedReceiver<R>,
     mut start: impl FnMut(R) -> (u32, F),
@@ -1784,6 +1803,27 @@ mod tests {
                 out.recv().await,
                 Some((ClipboardMsg::Data { id: 6, .. }, _))
             ));
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_paste_to_the_machine() {
+        let rt = rt();
+        let dir = test_dir("outgoing-unreadable");
+        LocalSet::new().block_on(&rt, async {
+            let (bridge, mut out, mut reports, serial) = copied_files(&dir).await;
+            // Gone since the copy; a folder in its place opens but cannot be
+            // read.
+            std::fs::remove_file(dir.join("a.bin")).unwrap();
+            std::fs::create_dir(dir.join("a.bin")).unwrap();
+            request(&bridge, 2, serial, 0);
+            assert!(matches!(
+                out.recv().await,
+                Some((ClipboardMsg::Abort { id: 2 }, _))
+            ));
+            let (_, p) = report(&mut reports).await;
+            assert!(matches!(p.state, State::Failed(_)), "{p:?}");
         });
         let _ = std::fs::remove_dir_all(dir);
     }
