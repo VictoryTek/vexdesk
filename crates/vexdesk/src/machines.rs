@@ -26,8 +26,8 @@ pub fn config_in(app_data: Option<OsString>) -> Option<PathBuf> {
     Some(base.join("VexDesk").join("config.toml"))
 }
 
-/// The config file's contents: the Linux Viewer's keys, `clipboard` and
-/// `screens`.
+/// The config file's contents: the Linux Viewer's keys, `clipboard`,
+/// `screens` and `check_updates`.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct Config {
     /// Every Machine connected to, in the order first connected.
@@ -42,6 +42,9 @@ struct Config {
     /// Set by hand: `false` turns clipboard sharing off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clipboard: Option<bool>,
+    /// Set by hand: `false` stops the look for a newer release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_updates: Option<bool>,
     /// The screen to mirror, per Machine; one with no entry shows the
     /// host's default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -539,6 +542,11 @@ impl Machines {
         }
     }
 
+    /// Whether the config leaves the look for a newer release on.
+    pub fn checks_updates(&self) -> bool {
+        self.config.check_updates != Some(false)
+    }
+
     /// Whether the config leaves clipboard sharing on.
     pub fn clipboard_shared(&self) -> bool {
         self.config.clipboard != Some(false)
@@ -620,6 +628,19 @@ mod tests {
         assert!(machines.clipboard_shared());
         machines.connect("ana@box");
         assert!(!config.text().contains("clipboard"));
+    }
+
+    #[test]
+    fn check_updates_false_in_the_config_stops_the_check_and_stays() {
+        let config = TempConfig::new("updates-off");
+        std::fs::create_dir_all(config.0.parent().unwrap()).unwrap();
+        assert!(Machines::load(config.path()).checks_updates());
+        std::fs::write(&config.0, "check_updates = false\n").unwrap();
+
+        let mut machines = Machines::load(config.path());
+        assert!(!machines.checks_updates());
+        machines.connect("ana@box");
+        assert!(config.text().contains("check_updates = false"));
     }
 
     #[test]

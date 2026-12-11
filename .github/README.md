@@ -76,6 +76,16 @@ in Settings → Apps, or the old copy stays beside the new one.
 
 Needs the Windows OpenSSH client, which ships with Windows 10 and 11.
 
+**Updates.** On launch VexDesk asks GitHub whether a newer release exists. If
+one does, an **Update to x.y.z** button appears in the tab bar: it downloads
+the installer, checks it against the release's SHA-256, closes VexDesk,
+installs (one admin prompt) and opens it again with your tabs. Command line
+options of that run, such as `--ssh-arg`, are not carried over, except
+`--no-clipboard`. A copy run
+from the zip gets the release page instead. To turn the check off, add
+`check_updates = false` to `%APPDATA%\VexDesk\config.toml`. Version 0.5.0
+and earlier cannot update themselves: install the next one by hand.
+
 ### NixOS
 
 Add the flake and enable the module. It installs `gliff` and `gliff-server`

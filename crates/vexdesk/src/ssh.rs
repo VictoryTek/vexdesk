@@ -171,7 +171,7 @@ fn host_key_checking_is_default(target: &SshTarget) -> bool {
 
 /// Start a console program with no console window: the viewer has none
 /// for it to share, so Windows would open a new one.
-fn no_window(cmd: &mut std::process::Command) {
+pub(crate) fn no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

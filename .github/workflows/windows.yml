@@ -8,6 +8,11 @@
 # own: they do not touch the version in Cargo.toml or upstream's v* tags. The prefix must not start with "v":
 # upstream's release job in ci.yml runs for every tag matching v* and fails on
 # a tag that is not its version.
+#
+# The release build is stamped with the tag's version (VEXDESK_VERSION): a
+# stamped vexdesk looks for a newer win-v release on launch and installs its
+# MSI (crates/vexdesk/src/update.rs). So the tag's form (win-v<x.y.z>) and
+# the MSI's name must not change, or installed viewers stop updating.
 name: Windows viewer
 
 on:
@@ -44,7 +49,11 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
-      - run: cargo build --release -p vexdesk --locked
+      - name: Build the viewer
+        shell: pwsh
+        run: |
+          $env:VEXDESK_VERSION = $env:GITHUB_REF_NAME -replace '^win-v', ''
+          cargo build --release -p vexdesk --locked
       - run: dotnet tool install --global wix --version 5.0.2
       - run: wix extension add -g WixToolset.Util.wixext/5.0.2 WixToolset.UI.wixext/5.0.2
       - name: Publish the viewer
