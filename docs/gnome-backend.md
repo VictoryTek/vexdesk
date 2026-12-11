@@ -48,7 +48,9 @@ What to know:
   install it, so there the screen stays locked.
 
 A blanked but unlocked screen also refuses sessions ("Session creation
-inhibited"); the server wakes it.
+inhibited"); the server wakes it. It never wakes a locked one:
+`org.gnome.ScreenSaver.SetActive(false)` takes the lock screen down without a
+password (seen on GNOME 50), so unlocking only happens as described above.
 
 ## `gnome-ipc`
 
