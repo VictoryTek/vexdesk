@@ -444,9 +444,16 @@ impl App {
         }
     }
 
-    /// Whether keys go to the address bar.
+    /// Whether keys stay with the window: in the address bar, a menu or the
+    /// update question.
     fn typing(&self) -> bool {
-        self.gui.as_ref().is_some_and(Gui::keys_local)
+        self.confirming() || self.gui.as_ref().is_some_and(Gui::keys_local)
+    }
+
+    /// The update question is up, from the click that asks it, which is
+    /// before the frame that shows it.
+    fn confirming(&self) -> bool {
+        matches!(self.update, update::State::Confirming(_))
     }
 
     /// A running Session is on screen, so the picture, pointer and keys are
@@ -535,6 +542,7 @@ impl App {
         // While a tab's menu is open every click is the window's, as one
         // that only closes it must not reach the remote.
         if p.y < self.tab_bar_bottom()
+            || self.confirming()
             || self.gui.as_ref().is_some_and(Gui::menu_open)
             || self.gui.as_ref().is_some_and(|g| g.on_paste_box(p.x, p.y))
         {
@@ -571,6 +579,8 @@ impl App {
         };
         if update::this_is_installed() {
             self.update.ask();
+            self.grab.set_active(false);
+            self.release_keys();
         } else {
             update::open_page(&offer.page());
         }

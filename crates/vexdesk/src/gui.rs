@@ -455,7 +455,11 @@ impl Gui {
                     let machine = scene.shown.unwrap_or_default();
                     let frame = egui::Frame::NONE.fill(Color32::BLACK);
                     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-                        password_prompt(ui, machine, prompt, *retry, typed, &mut action);
+                        // Not under the update question, where its field would
+                        // take the keys and Enter send half a password.
+                        if !matches!(scene.update, update::State::Confirming(_)) {
+                            password_prompt(ui, machine, prompt, *retry, typed, &mut action);
+                        }
                     });
                     None
                 }
