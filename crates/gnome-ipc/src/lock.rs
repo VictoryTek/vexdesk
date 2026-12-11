@@ -202,14 +202,7 @@ impl Logind {
     /// Wait until the desktop says it has locked, so that whoever looks next
     /// sees it.
     pub fn wait_locked(&self, session: &str, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        while !self.is_locked(session)? {
-            if Instant::now() >= deadline {
-                bail!("the screen did not lock within {timeout:?}");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Ok(())
+        poll(timeout, "lock", || self.is_locked(session))
     }
 
     /// Wait until the desktop has left its lock screen: only then does it
@@ -220,15 +213,22 @@ impl Logind {
         desktop: &Connection,
         timeout: Duration,
     ) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        while self.is_locked(session)? || crate::power::is_blanked(desktop)? {
-            if Instant::now() >= deadline {
-                bail!("the screen did not unlock within {timeout:?}");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Ok(())
+        poll(timeout, "unlock", || {
+            Ok(!self.is_locked(session)? && !crate::power::is_blanked(desktop)?)
+        })
     }
+}
+
+/// Ask `done` every 100 ms until it says so.
+fn poll(timeout: Duration, what: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while !done()? {
+        if Instant::now() >= deadline {
+            bail!("the screen did not {what} within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

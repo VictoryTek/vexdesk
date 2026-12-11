@@ -30,7 +30,7 @@ pub fn prepare(desktop: &GraphicalSession) -> Result<()> {
     if !lock::enabled(setting.as_deref()) || !behind_a_login(std::env::args_os()) {
         return Ok(());
     }
-    let (logind, hold) = match hold(desktop) {
+    let (logind, hold) = match register_hold(desktop) {
         Ok(held) => held,
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "a locked screen cannot be unlocked");
@@ -57,7 +57,7 @@ fn behind_a_login(args: impl IntoIterator<Item = OsString>) -> bool {
 
 /// Decide what this server does about the lock and, if it needs the screen
 /// unlocked, register it and start its watcher.
-fn hold(desktop: &GraphicalSession) -> Result<(Logind, Hold)> {
+fn register_hold(desktop: &GraphicalSession) -> Result<(Logind, Hold)> {
     let logind = Logind::connect()?;
     let dir = desktop.runtime_dir.join("gliff/unlock");
     let registry = Registry::at(&dir);

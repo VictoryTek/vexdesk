@@ -36,10 +36,26 @@ fn main() -> Result<()> {
             eprintln!("cannot read the unlock registry: {e}");
             0
         });
-    if lock::should_lock(left) {
-        let logind = Logind::connect()?;
-        logind.lock(session)?;
-        logind.wait_locked(session, Duration::from_secs(5))?;
+    if !lock::should_lock(left) {
+        return Ok(());
+    }
+    // Nobody else will lock it, so a passing failure is tried again.
+    let mut tries = 1;
+    while let Err(e) = relock(session) {
+        if tries == LOCK_TRIES {
+            return Err(e);
+        }
+        eprintln!("cannot lock the screen, trying again: {e:#}");
+        tries += 1;
+        std::thread::sleep(Duration::from_secs(1));
     }
     Ok(())
+}
+
+const LOCK_TRIES: u32 = 5;
+
+fn relock(session: &str) -> Result<()> {
+    let logind = Logind::connect()?;
+    logind.lock(session)?;
+    logind.wait_locked(session, Duration::from_secs(5))
 }
