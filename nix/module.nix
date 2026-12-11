@@ -14,10 +14,21 @@ in
       defaultText = lib.literalExpression "gliff.packages.\${system}.default";
       description = "The gliff package to install.";
     };
+    unlockLockedScreen = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether gliff-server unlocks a locked GNOME screen for the SSH user
+        who connects, and locks it again afterwards.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
     hardware.graphics.enable = lib.mkDefault true;
+    environment.sessionVariables = lib.mkIf (!cfg.unlockLockedScreen) {
+      GLIFF_GNOME_UNLOCK = "0";
+    };
   };
 }

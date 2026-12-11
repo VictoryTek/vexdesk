@@ -9,19 +9,41 @@ GNOME has no public API for this. The backend uses Mutter's private D-Bus
 interfaces (`org.gnome.Mutter.RemoteDesktop`, `ScreenCast`, `DisplayConfig`),
 which promise no compatibility between GNOME releases.
 
-## Limit
+## Locked screen
 
-A locked screen cannot be captured or controlled. GNOME's lock screen runs in
-the `unlock-dialog` session mode, which does not allow screencast; Shell
-closes every remote-desktop session when the screen locks and refuses new
-ones until it is unlocked.
+GNOME's lock screen runs in the `unlock-dialog` session mode, which does not
+allow screencast: Shell closes every remote-desktop session when the screen
+locks and refuses new ones until it is unlocked. So `gliff-server` unlocks a
+locked screen when it starts. The SSH login is the authentication; no password
+is asked for beyond it.
 
-The same refusal ("Session creation inhibited") happens when the screen has
-blanked from idle, even with screen lock switched off. Waking it with
-`gdbus call --session --dest org.gnome.ScreenSaver --object-path
-/org/gnome/ScreenSaver --method org.gnome.ScreenSaver.SetActive false` lets
-capture start again. With screen lock on, that call probably shows the
-password prompt instead.
+- It asks logind (`UnlockSession`, allowed for the session's owner) and waits
+  for Shell to leave the lock screen.
+- Before that it starts `gliff-gnome-relock`, a transient unit of the user's
+  systemd (`gliff-relock-<pid>-<start>`). When the server is gone (it ended,
+  the link dropped, it crashed or was killed) the watcher locks the screen
+  again. If the watcher cannot be started, the screen is not unlocked.
+- A screen that was not locked at connect is not locked at disconnect.
+- Several servers on one host are counted in `$XDG_RUNTIME_DIR/gliff/unlock`;
+  the last one to go locks.
+
+To switch it off, set `GLIFF_GNOME_UNLOCK=0` in the server's environment
+(NixOS: `programs.gliff.unlockLockedScreen = false;`).
+
+What to know:
+
+- While a session runs, the host's own monitors, keyboard and mouse are
+  unlocked.
+- With key-only SSH logins no password is typed at all.
+- Locking the screen at the host during a session ends the session. A viewer
+  that reconnects unlocks it again.
+- A viewer connecting in the moment the last server locks may be refused; its
+  next attempt unlocks.
+- The watcher is installed by the Nix package. The Arch package does not
+  install it, so there the screen stays locked.
+
+A blanked but unlocked screen also refuses sessions ("Session creation
+inhibited"); the server wakes it.
 
 ## `gnome-ipc`
 

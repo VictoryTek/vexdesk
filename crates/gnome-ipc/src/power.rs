@@ -6,8 +6,8 @@
 //! needs two things: [`wake`] the screen before a session is created, and an
 //! [`IdleInhibitor`] held while it runs so the idle timer never fires.
 //!
-//! A screen that is really locked is not handled: waking it would need the
-//! user's password.
+//! A screen that is really locked is not woken from here; [`crate::lock`]
+//! unlocks it before the server starts.
 
 use anyhow::{Context, Result};
 use zbus::blocking::Connection;

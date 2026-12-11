@@ -609,3 +609,7 @@ On Mutter 50.6 (NVIDIA desktop, `us` server) `SetKeymap` works when called as th
 Probe (`gliff-gnome-layout-probe`, native path): all 15 scenarios pass, including `ö ß ü` on `de` and `й` on `ru`, which typed nothing on the keysym path; no GNOME Shell crash in the journal over four runs; the desktop's own keymap is read back after the input ends (the probe checks that it differed while installed). Not run: a multi-layout server and a host layout switch during a session.
 
 Two changes beyond the plan: `gnome-backend` now applies `InputConfig.keymap` (the viewer's Hello keymap) when the input starts, which it ignored before, so on Mutter 46 to 49 the keysym path now starts at connect instead of at the first layout change; and `GLIFF_GNOME_KEYSYMS=1` forces the keysym path.
+
+### GNOME: a locked screen is unlocked on connect (#105, 2026-12-10)
+
+Replaces the M0 limit "a locked workstation cannot be reached". `gliff-server` unlocks through logind with the SSH login as the authentication, and `gliff-gnome-relock`, a user unit outside the server, locks again however the server ends. How it works is in `docs/gnome-backend.md`, "Locked screen".
