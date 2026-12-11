@@ -27,6 +27,12 @@ is asked for beyond it.
 - Several servers on one host are counted in `$XDG_RUNTIME_DIR/gliff/unlock`;
   the last one to go locks.
 
+A link that drops without closing (Wi-Fi lost, the viewer's machine asleep)
+ends the server only when sshd notices, and the screen is unlocked until then.
+The NixOS module sets sshd's `ClientAliveInterval 15` (45 s, for every ssh
+login on the host). Elsewhere, set it in `sshd_config` yourself: without it
+this can take hours.
+
 To switch it off, set `GLIFF_GNOME_UNLOCK=0` in the server's environment
 (NixOS: `programs.gliff.unlockLockedScreen = false;`).
 

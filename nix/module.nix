@@ -30,5 +30,9 @@ in
     environment.sessionVariables = lib.mkIf (!cfg.unlockLockedScreen) {
       GLIFF_GNOME_UNLOCK = "0";
     };
+    # The screen locks when the server ends, and a link that dies without a
+    # word ends it only once sshd notices: after 45 s with this, not hours.
+    services.openssh.settings.ClientAliveInterval =
+      lib.mkIf cfg.unlockLockedScreen (lib.mkDefault 15);
   };
 }
