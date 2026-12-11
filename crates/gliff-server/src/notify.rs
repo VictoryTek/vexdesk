@@ -1,7 +1,9 @@
 //! Desktop notifications for pastes from the client that take a while, over
 //! `org.freedesktop.Notifications` on the session bus. The remote side has no
 //! gliff window, so a notification is where progress and cancel live. Daemons
-//! such as mako, dunst and swaync draw the `value` hint as a bar.
+//! such as mako, dunst and swaync draw the `value` hint as a bar. GNOME
+//! Shell draws none and shows every update as a new banner, so there a job is
+//! posted once and again only when it ends.
 //!
 //! libdbus is blocking, so one thread owns the connection: it posts each
 //! report as it arrives and dispatches the daemon's signals in between.
@@ -56,7 +58,12 @@ pub fn forward_cancels(mut cancels: UnboundedReceiver<u32>, jobs: Jobs) {
 
 fn run(reports: Receiver<(u32, Progress)>, cancels: UnboundedSender<u32>) -> dbus::Result<()> {
     let conn = Connection::new_session()?;
-    let notes = Arc::new(Mutex::new(Notes::default()));
+    // A daemon that does not answer is treated as one that updates in place.
+    let daemon: dbus::Result<(String, String, String, String)> = conn
+        .with_proxy(BUS, PATH, CALL_TIMEOUT)
+        .method_call(BUS, "GetServerInformation", ());
+    let daemon = daemon.map(|d| d.0).unwrap_or_default();
+    let notes = Arc::new(Mutex::new(Notes::for_daemon(&daemon)));
     let on_action = notes.clone();
     conn.add_match(
         MatchRule::new_signal(BUS, "ActionInvoked"),
@@ -124,9 +131,18 @@ struct Notes {
     by_job: HashMap<u32, u32>,
     by_note: HashMap<u32, u32>,
     silenced: Vec<u32>,
+    /// The daemon shows a replaced notification as a new banner.
+    banner_per_update: bool,
 }
 
 impl Notes {
+    fn for_daemon(name: &str) -> Self {
+        Self {
+            banner_per_update: name == "gnome-shell",
+            ..Self::default()
+        }
+    }
+
     /// The notification id to replace for this report, or `None` to skip it.
     fn slot_for(&mut self, job: u32, p: &Progress) -> Option<u32> {
         if self.silenced.contains(&job) {
@@ -136,7 +152,11 @@ impl Notes {
             }
             return None;
         }
-        Some(self.by_job.get(&job).copied().unwrap_or(0))
+        let shown = self.by_job.get(&job).copied();
+        if self.banner_per_update && shown.is_some() && !p.is_final() {
+            return None;
+        }
+        Some(shown.unwrap_or(0))
     }
 
     fn shown(&mut self, job: u32, note: u32, done: bool) {
@@ -244,6 +264,21 @@ mod tests {
         assert_eq!(n.timeout, 0);
         let unknown = render(&running(None));
         assert_eq!(hint_i32(&unknown, "value"), None);
+    }
+
+    #[test]
+    fn on_gnome_a_shown_paste_is_not_updated_until_it_ends() {
+        let mut notes = Notes::for_daemon("gnome-shell");
+        assert_eq!(notes.slot_for(7, &running(None)), Some(0));
+        notes.shown(7, 42, false);
+        assert_eq!(notes.slot_for(7, &running(None)), None);
+        assert_eq!(notes.job_of(42), Some(7));
+        let mut done = running(None);
+        done.state = State::Done;
+        assert_eq!(notes.slot_for(7, &done), Some(42));
+        let mut other = Notes::for_daemon("mako");
+        other.shown(7, 42, false);
+        assert_eq!(other.slot_for(7, &running(None)), Some(42));
     }
 
     #[test]

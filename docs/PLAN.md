@@ -129,6 +129,7 @@ Upstream files edited so far:
 | `crates/gliff-vk/src/device.rs` | one new public function `Gpu::dmabuf_modifiers` (about 40 lines, nothing else touched; approved 2026-11-19) | PipeWire's producer picks the modifier, so the consumer must offer the list Vulkan can import; `modifier_properties` is crate-private |
 | `.github/actions/setup/action.yml` | two words added to the pacman package list: `pipewire clang` (approved 2026-11-19, additive only) | CI builds in an Arch container; `gnome-capture` needs libpipewire, and its bindgen needs clang, so CI could not compile the workspace without them |
 | `crates/gliff-transport/src/clipboard/files.rs` | `walk` joins path components with `/` instead of `Path::to_str`; one `cfg_attr` for an unused `mut` on non-unix (2026-11-25; Sol round 1 approved) | on Windows the wire path came out as `photos\a.txt`, while the wire format uses `/`; found by M7 step 0 |
+| `crates/gliff-server/src/notify.rs` | on `gnome-shell`, a shown paste's notification is not updated until it ends (approved 2026-12-11, #122) | GNOME shows every replaced notification as a new banner with sound |
 | `Cargo.lock` | generated | follows the lines above |
 
 Still to come, and the places most likely to need an upstream edit: the viewer (`crates/gliff/src/keymap.rs`, `net.rs`, `paintable.rs`, M4) and `gliff-probe` (M3 probes go in a new binary or module first).

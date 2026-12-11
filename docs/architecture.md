@@ -269,7 +269,10 @@ Every crate with `unsafe` documents the safety requirements at each block.
   done, total and rate, until it ends. The client shows a bar with a cancel
   button over the video; the server, which has no window, posts a desktop
   notification with a progress bar and a Cancel action over
-  `org.freedesktop.Notifications`. Cancel drops the fetch, which sends
+  `org.freedesktop.Notifications`. GNOME Shell shows every replaced
+  notification as a new banner and draws no bar, so there the server posts
+  one when the paste shows and one when it ends. `vexdesk` also shows its bar
+  while the server pastes from it; the Linux viewer does not. Cancel drops the fetch, which sends
   `Abort`. A failed paste is always reported, however short, except in
   two cases that end as cancelled: an `Abort` from the peer before any data
   reached the sink, which is nearly always a refusal of an offer replaced or

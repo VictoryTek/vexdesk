@@ -1310,7 +1310,7 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 };
                 if let State::Failed(e) = &progress.state {
-                    tracing::warn!(error = %e, "paste from the remote failed");
+                    tracing::warn!(error = %e, "a paste failed");
                 }
                 if progress.is_final() {
                     session.pastes.remove(&job);
