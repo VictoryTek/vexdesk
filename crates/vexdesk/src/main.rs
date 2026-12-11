@@ -1264,6 +1264,9 @@ impl ApplicationHandler<AppEvent> for App {
                 tracing::debug!("window unfocused");
                 self.grab.set_active(false);
                 self.release_keys();
+                if self.finger.drop_finger() {
+                    self.pointer_button(MouseButton::Left, false);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
             WindowEvent::CursorLeft { .. } => self.cursor = None,

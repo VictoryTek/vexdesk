@@ -1,5 +1,7 @@
 //! The finger that is the pointer: on a touch screen the first one down is
 //! the left button, as in the Linux Viewer, and the others do nothing.
+//! winit reports a pen the same way, so its tip clicks too; a hovering pen
+//! does nothing.
 
 use winit::event::TouchPhase;
 
@@ -33,6 +35,12 @@ impl Finger {
         }
         self.0 = None;
         Some(Act::Release)
+    }
+
+    /// Forget the finger, whose lift may never come: a system gesture can
+    /// take it. True when there was one, so the button has to be released.
+    pub fn drop_finger(&mut self) -> bool {
+        self.0.take().is_some()
     }
 }
 
@@ -77,6 +85,17 @@ mod tests {
         let mut f = Finger::default();
         f.on(7, Started);
         assert_eq!(f.on(7, Cancelled), Some(Act::Release));
+    }
+
+    #[test]
+    fn a_finger_dropped_with_the_window_releases_once() {
+        let mut f = Finger::default();
+        assert!(!f.drop_finger());
+        f.on(7, Started);
+        assert!(f.drop_finger());
+        // Its lift, if it still comes, is nothing.
+        assert_eq!(f.on(7, Ended), None);
+        assert_eq!(f.on(8, Started), Some(Act::Press));
     }
 
     #[test]
