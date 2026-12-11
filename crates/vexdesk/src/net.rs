@@ -1956,7 +1956,7 @@ mod tests {
 
             window.cancel_paste();
             assert!(
-                matches!(server.recv().await, ClientMsg::ClipboardAbort { id: a, .. } if a == id)
+                matches!(server.recv().await, ClientMsg::ClipboardAbort { id: a, cancelled: None } if a == id)
             );
             loop {
                 if let UiEvent::Transfer { id, progress } = window.event().await {

@@ -130,8 +130,8 @@ Upstream files edited so far:
 | `.github/actions/setup/action.yml` | two words added to the pacman package list: `pipewire clang` (approved 2026-11-19, additive only) | CI builds in an Arch container; `gnome-capture` needs libpipewire, and its bindgen needs clang, so CI could not compile the workspace without them |
 | `crates/gliff-transport/src/clipboard/files.rs` | `walk` joins path components with `/` instead of `Path::to_str`; one `cfg_attr` for an unused `mut` on non-unix (2026-11-25; Sol round 1 approved) | on Windows the wire path came out as `photos\a.txt`, while the wire format uses `/`; found by M7 step 0 |
 | `crates/gliff-proto/src/msg.rs`, `crates/gliff-proto/src/clipboard.rs` | `ClipboardAbort` gains an optional `#[n(1)] cancelled`; new `ClipboardMsg::Cancel` maps to an Abort with it set (approved 2026-12-11, #126) | the Machine can tell a cancelled paste from a cut-off one; older peers read a plain Abort |
-| `crates/gliff-transport/src/clipboard/mod.rs`, `progress.rs` | `TransferError::Cancelled`, `cancel_serving`, `refuse_cancelled`; a Cancelled fetch ends as `State::Cancelled` (#126) | same |
-| `crates/gliff-probe/src/main.rs`, `crates/gnome-backend/examples/serve_probe.rs` | the new field in two struct literals and one pattern (#126) | compile fallout |
+| `crates/gliff-transport/src/clipboard/mod.rs`, `progress.rs` | `TransferError::Cancelled`, `cancel_serving`, `refuse_cancelled`; a Cancelled fetch ends as `State::Cancelled` (approved 2026-12-11, #126) | same |
+| `crates/gliff-probe/src/main.rs` | the new field in one struct literal (approved 2026-12-11, #126) | compile fallout |
 | `crates/gliff-server/src/notify.rs` | on `gnome-shell`, a shown paste's notification is not updated until it ends (approved 2026-12-11, #122) | GNOME shows every replaced notification as a new banner with sound |
 | `Cargo.lock` | generated | follows the lines above |
 

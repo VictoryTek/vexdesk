@@ -277,19 +277,15 @@ impl Transfers {
     /// The peer ended transfer `id`: stop serving it, and fail a fetch of it
     /// with `why`.
     fn on_peer_end(&self, id: u32, why: TransferError) {
-        {
-            {
-                let (outgoing, incoming) = {
-                    let mut inner = self.inner.borrow_mut();
-                    (inner.outgoing.remove(&id), inner.incoming.remove(&id))
-                };
-                if let Some(o) = outgoing {
-                    o.task.abort();
-                }
-                if let Some(i) = incoming {
-                    let _ = i.chunks.try_send(Chunk::Fail(why));
-                }
-            }
+        let (outgoing, incoming) = {
+            let mut inner = self.inner.borrow_mut();
+            (inner.outgoing.remove(&id), inner.incoming.remove(&id))
+        };
+        if let Some(o) = outgoing {
+            o.task.abort();
+        }
+        if let Some(i) = incoming {
+            let _ = i.chunks.try_send(Chunk::Fail(why));
         }
     }
 
