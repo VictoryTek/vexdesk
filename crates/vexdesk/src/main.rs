@@ -262,7 +262,8 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     // Last: the MSI cannot replace a running exe.
     if let Some(msi) = app.install {
-        update::install_and_relaunch(&msi).context("cannot install the update")?;
+        update::install_and_relaunch(&msi, app.options.share_clipboard)
+            .context("cannot install the update")?;
     }
     Ok(if app.failed {
         ExitCode::FAILURE
@@ -453,7 +454,7 @@ impl App {
     /// The update question is up, from the click that asks it, which is
     /// before the frame that shows it.
     fn confirming(&self) -> bool {
-        matches!(self.update, update::State::Confirming(_))
+        self.update.confirming()
     }
 
     /// A running Session is on screen, so the picture, pointer and keys are

@@ -457,7 +457,7 @@ impl Gui {
                     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                         // Not under the update question, where its field would
                         // take the keys and Enter send half a password.
-                        if !matches!(scene.update, update::State::Confirming(_)) {
+                        if !scene.update.confirming() {
                             password_prompt(ui, machine, prompt, *retry, typed, &mut action);
                         }
                     });

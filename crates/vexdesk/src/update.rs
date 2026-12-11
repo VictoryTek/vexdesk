@@ -30,7 +30,7 @@ const POLL: Duration = Duration::from_millis(200);
 /// environment variables, which `cmd` expands once, so no `%` or `&` in them
 /// is read as its own. `&`, not `&&`: a cancelled install reopens the old
 /// version.
-const HELPER_LINE: &str = r#"start "" /wait msiexec /i "%VEXDESK_MSI%" /passive /norestart & start "" /d "%VEXDESK_DIR%" "%VEXDESK_EXE%""#;
+const HELPER_LINE: &str = r#"start "" /wait "%SystemRoot%\System32\msiexec.exe" /i "%VEXDESK_MSI%" /passive /norestart & start "" /d "%VEXDESK_DIR%" "%VEXDESK_EXE%""#;
 
 /// A release version, `x.y.z`, ordered by number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -198,6 +198,10 @@ pub enum State {
 }
 
 impl State {
+    pub fn confirming(&self) -> bool {
+        matches!(self, State::Confirming(_))
+    }
+
     pub fn offer(&self) -> Option<&Offer> {
         match self {
             State::None => None,
@@ -356,8 +360,10 @@ fn curl() -> anyhow::Result<Command> {
 
 /// Start the hidden helper that installs `msi` and opens the app again. Call
 /// it last: the app must be gone for the MSI to replace it. The helper is not
-/// elevated, so neither is the app it starts; msiexec asks for itself.
-pub fn install_and_relaunch(msi: &Path) -> anyhow::Result<()> {
+/// elevated, so neither is the app it starts; msiexec asks for itself. The
+/// new app keeps `--no-clipboard`, so an update never turns sharing back on.
+pub fn install_and_relaunch(msi: &Path, share_clipboard: bool) -> anyhow::Result<()> {
+    let line = helper_line(share_clipboard);
     let exe = std::env::current_exe()?;
     let dir = exe.parent().context("the exe has no folder")?;
     let mut cmd = system32("cmd.exe")?;
@@ -372,12 +378,21 @@ pub fn install_and_relaunch(msi: &Path) -> anyhow::Result<()> {
     {
         use std::os::windows::process::CommandExt;
         // `/s` strips the outer quotes and keeps the rest as written.
-        cmd.raw_arg(format!("/d /v:off /s /c \"{HELPER_LINE}\""));
+        cmd.raw_arg(format!("/d /v:off /s /c \"{line}\""));
     }
     #[cfg(not(windows))]
-    cmd.args(["/c", HELPER_LINE]);
+    cmd.args(["/c", &line]);
     cmd.spawn().context("cannot run cmd.exe")?;
     Ok(())
+}
+
+fn helper_line(share_clipboard: bool) -> String {
+    let flag = if share_clipboard {
+        ""
+    } else {
+        " --no-clipboard"
+    };
+    format!("{HELPER_LINE}{flag}")
 }
 
 /// Show `url` in the default browser.
@@ -587,6 +602,12 @@ mod tests {
         // The button tries again.
         state.ask();
         assert_eq!(state.confirm(), Some(offer));
+    }
+
+    #[test]
+    fn the_relaunch_keeps_clipboard_sharing_off() {
+        assert!(helper_line(false).ends_with(r#""%VEXDESK_EXE%" --no-clipboard"#));
+        assert!(helper_line(true).ends_with(r#""%VEXDESK_EXE%""#));
     }
 
     #[cfg(windows)]

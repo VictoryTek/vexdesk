@@ -542,11 +542,12 @@ impl Machines {
         }
     }
 
-    /// Whether the config leaves clipboard sharing on.
+    /// Whether the config leaves the look for a newer release on.
     pub fn checks_updates(&self) -> bool {
         self.config.check_updates != Some(false)
     }
 
+    /// Whether the config leaves clipboard sharing on.
     pub fn clipboard_shared(&self) -> bool {
         self.config.clipboard != Some(false)
     }
