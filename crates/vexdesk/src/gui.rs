@@ -18,6 +18,7 @@ use winit::window::Window;
 
 use crate::adwaita::{self, alpha, Mark, Palette};
 use crate::machines::{ScreenMenu, Status};
+use crate::update;
 use crate::view::{self, Fit};
 
 /// The tab bar's height, in logical pixels. The picture goes below it.
@@ -47,6 +48,8 @@ pub struct Scene<'a> {
     /// The window is fullscreen: the tab bar hides and slides in over the
     /// picture at the top edge.
     pub fullscreen: bool,
+    /// Where an update to vexdesk stands.
+    pub update: &'a update::State,
     pub body: Body<'a>,
 }
 
@@ -85,6 +88,11 @@ pub enum Action {
     },
     /// Fullscreen on or off.
     Fullscreen,
+    /// The update button.
+    Update,
+    /// Yes, or no, to the question the update button asks.
+    ConfirmUpdate,
+    CancelUpdate,
     /// Mirror this screen of `machine`, or its default with `None`.
     ChooseScreen {
         machine: String,
@@ -116,7 +124,8 @@ pub struct Gui {
     /// The paste box over the picture in the last frame, whose clicks are
     /// the window's.
     paste_box: Option<Rect>,
-    /// A tab's screen menu was open in the last frame.
+    /// A tab's screen menu, or the update question, was open in the last
+    /// frame.
     menu_open: bool,
     /// When egui asked to be drawn again, if it did.
     pub repaint_at: Option<Instant>,
@@ -331,12 +340,14 @@ impl Gui {
     }
 
     /// Whether keys are the window's and not the remote's: typed in the
-    /// address bar, or while a tab's menu is open (Escape closes it).
+    /// address bar, or while a tab's menu or the update question is open
+    /// (Escape closes it).
     pub fn keys_local(&self) -> bool {
         self.typing || self.menu_open
     }
 
-    /// Whether a tab's screen menu is open, so the pointer is the window's.
+    /// Whether a tab's screen menu or the update question is open, so the
+    /// pointer is the window's.
     pub fn menu_open(&self) -> bool {
         self.menu_open
     }
@@ -464,6 +475,10 @@ impl Gui {
                     bar_contents(ui, &scene, address, stats_on, &mut menu_open, &mut action)
                 });
             }
+            if let update::State::Confirming(offer) = scene.update {
+                menu_open = true;
+                update_prompt(ui, offer.version, &mut action);
+            }
         });
         self.typing = self.ctx.memory(|m| m.has_focus(address_id()));
         self.paste_box = paste_box;
@@ -570,10 +585,66 @@ fn bar_contents(
         if toggle(ui, *stats_on, "Show stats", adwaita::paint_monitor) {
             *stats_on = !*stats_on;
         }
+        update_button(ui, scene.update, action);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             tab_bar(ui, scene, address, menu_open, action)
         });
     });
+}
+
+/// The offer of a newer release, left of the toggles. Like them it takes
+/// clicks alone, so keys stay with the remote.
+fn update_button(ui: &mut egui::Ui, state: &update::State, action: &mut Option<Action>) {
+    let Some(offer) = state.offer() else {
+        return;
+    };
+    let (label, hint) = match state {
+        update::State::Downloading(_, percent) => (format!("Downloading {percent} %"), None),
+        update::State::Failed(_, reason) => ("Update failed".to_owned(), Some(reason.as_str())),
+        _ => (format!("Update to {}", offer.version), None),
+    };
+    let button = egui::Button::new(label).sense(egui::Sense::CLICK);
+    let enabled = !matches!(state, update::State::Downloading(..));
+    let mut response = ui.add_enabled(enabled, button);
+    if let Some(hint) = hint {
+        response = response.on_hover_text(hint);
+    }
+    if response.clicked_by(egui::PointerButton::Primary) {
+        *action = Some(Action::Update);
+    }
+}
+
+/// The question before an update, which closes the app.
+fn update_prompt(ui: &mut egui::Ui, version: update::Version, action: &mut Option<Action>) {
+    let mut open = true;
+    let mut answer = None;
+    egui::Window::new(format!("Update VexDesk to {version}?"))
+        .id(egui::Id::unique("update prompt"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .movable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            ui.label("VexDesk closes to install it. Your tabs reconnect afterwards;");
+            ui.label("ssh may ask for passwords again.");
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Update").clicked() {
+                        answer = Some(Action::ConfirmUpdate);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(Action::CancelUpdate);
+                    }
+                });
+            });
+        });
+    if !open || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        answer = Some(Action::CancelUpdate);
+    }
+    if answer.is_some() {
+        *action = answer;
+    }
 }
 
 /// A tab per Machine, then the + or, in its place, the address bar.
@@ -1188,6 +1259,7 @@ mod tests {
             paste: None,
             stats: None,
             fullscreen: false,
+            update: &update::State::None,
             body: Body::Message(""),
         };
         assert!(remote_has_keys(&scene(Some("a"))));

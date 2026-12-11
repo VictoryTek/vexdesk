@@ -32,6 +32,7 @@ mod machines;
 mod net;
 mod ssh;
 mod touch;
+mod update;
 mod view;
 
 use std::collections::{BTreeMap, HashSet};
@@ -40,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use askpass::Question;
 use clap::Parser;
 use gliff_proto::{Axis, ClientMsg};
@@ -68,7 +70,7 @@ const LAYOUT_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = update::VERSION_TEXT,
     about = "Show a remote desktop served by gliff-server over ssh"
 )]
 struct Cli {
@@ -206,6 +208,8 @@ fn run() -> anyhow::Result<ExitCode> {
         released: false,
         capture_hinted: false,
         layout: layout_tx,
+        update: update::State::None,
+        install: None,
     };
     match cli {
         Ok(cli) => {
@@ -227,6 +231,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 app.connect(&host);
             }
             app.sync_shown();
+            app.check_for_updates();
         }
         // No console to print to: the window shows what clap would have,
         // help and version included.
@@ -254,6 +259,10 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     if let Some(reason) = app.fatal {
         anyhow::bail!(reason);
+    }
+    // Last: the MSI cannot replace a running exe.
+    if let Some(msi) = app.install {
+        update::install_and_relaunch(&msi).context("cannot install the update")?;
     }
     Ok(if app.failed {
         ExitCode::FAILURE
@@ -284,6 +293,8 @@ enum AppEvent {
     /// A later launch, with the address it named: show that Machine's tab
     /// and come to the front.
     Open(Option<String>),
+    /// News of a newer release of vexdesk.
+    Update(update::Event),
 }
 
 /// A running Session's handles and what the window knows of it.
@@ -409,6 +420,10 @@ struct App {
     capture_hinted: bool,
     /// The window's Windows keyboard layout, which the Sessions follow.
     layout: watch::Sender<layout::Layout>,
+    /// Where an update to vexdesk stands.
+    update: update::State,
+    /// The checked MSI to install once the app has ended.
+    install: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -528,6 +543,61 @@ impl App {
         let g = self.shown_session()?.geometry?;
         let fit = self.fit()?;
         Some(view::to_remote(&fit, g.stream, g.scale_milli, p.x, p.y))
+    }
+
+    /// Look for a newer release, if this build knows its own and the
+    /// config does not say otherwise.
+    fn check_for_updates(&self) {
+        let Some(own) = update::own_version(update::STAMP) else {
+            return;
+        };
+        if self.machines.checks_updates() {
+            update::spawn_check(own, self.update_reporter());
+        }
+    }
+
+    fn update_reporter(&self) -> impl Fn(update::Event) + Send + 'static {
+        let proxy = self.proxy.clone();
+        move |event| {
+            let _ = proxy.send_event(AppEvent::Update(event));
+        }
+    }
+
+    /// The update button: ask first, or, for an exe the MSI did not install,
+    /// open the release's page.
+    fn offer_update(&mut self) {
+        let Some(offer) = self.update.offer() else {
+            return;
+        };
+        if update::this_is_installed() {
+            self.update.ask();
+        } else {
+            update::open_page(&offer.page());
+        }
+        self.redraw_soon();
+    }
+
+    fn update_event(&mut self, event_loop: &ActiveEventLoop, event: update::Event) {
+        match event {
+            update::Event::Offer(offer) => self.update = update::State::Offered(offer),
+            update::Event::Progress(percent) => self.update.progress(percent),
+            update::Event::Failed(reason) => self.update.failed(reason),
+            update::Event::Ready(msi) => {
+                self.install = Some(msi);
+                self.quit(event_loop);
+            }
+        }
+        self.redraw_soon();
+    }
+
+    /// Say Bye to every Session and end the app.
+    fn quit(&self, event_loop: &ActiveEventLoop) {
+        for s in &self.sessions {
+            if let Some(tx) = &s.input {
+                let _ = tx.send(ClientMsg::Bye);
+            }
+        }
+        event_loop.exit();
     }
 
     /// Connect to `address`, from the address bar, the command line or a
@@ -857,6 +927,7 @@ impl App {
             paste: paste.as_ref(),
             stats: stats.as_deref(),
             fullscreen,
+            update: &self.update,
             body,
         };
         let was_typing = gui.keys_local();
@@ -888,6 +959,17 @@ impl App {
                 self.choose_screen(&machine, screen);
             }
             Some(Action::Fullscreen) => self.toggle_fullscreen(),
+            Some(Action::Update) => self.offer_update(),
+            Some(Action::ConfirmUpdate) => {
+                if let Some(offer) = self.update.confirm() {
+                    update::spawn_download(offer, self.update_reporter());
+                }
+                self.redraw_soon();
+            }
+            Some(Action::CancelUpdate) => {
+                self.update.cancel();
+                self.redraw_soon();
+            }
             Some(Action::Move {
                 machine,
                 target,
@@ -1125,6 +1207,10 @@ impl ApplicationHandler<AppEvent> for App {
                 self.toggle_fullscreen();
                 return;
             }
+            AppEvent::Update(event) => {
+                self.update_event(event_loop, event);
+                return;
+            }
             AppEvent::Open(address) => {
                 if let Some(address) = address {
                     self.connect(&address);
@@ -1239,14 +1325,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
         }
         match event {
-            WindowEvent::CloseRequested => {
-                for s in &self.sessions {
-                    if let Some(tx) = &s.input {
-                        let _ = tx.send(ClientMsg::Bye);
-                    }
-                }
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.resize_due = Some(Instant::now() + RESIZE_SETTLE);
