@@ -5,7 +5,8 @@
 //! unlocks it through logind (the session's owner may) before it starts. A
 //! watcher outside the server locks it again when the server is gone. Several
 //! servers can serve one host, so each one that needs the screen unlocked
-//! is entered in a [`Registry`], and only the last to go locks it.
+//! is entered in a [`Registry`], and only the last to go locks it. Both ends
+//! hold [`Registry::exclusive`] while they read the lock and change it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,6 +87,15 @@ pub struct Registry {
 impl Registry {
     pub fn at(dir: &Path) -> Self {
         Self { dir: dir.into() }
+    }
+
+    /// Wait for the other servers and watchers to be done with the lock; it
+    /// is ours until the file is dropped, or this process dies.
+    pub fn exclusive(&self) -> io::Result<std::fs::File> {
+        std::fs::create_dir_all(&self.dir)?;
+        let file = std::fs::File::create(self.dir.join(".lock"))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(file)
     }
 
     pub fn add(&self, pid: u32, start: u64) -> io::Result<()> {
@@ -172,6 +182,19 @@ impl Logind {
         self.manager()?
             .call::<_, _, ()>("LockSession", &(session,))
             .context("logind LockSession")
+    }
+
+    /// Wait until the desktop says it has locked, so that whoever looks next
+    /// sees it.
+    pub fn wait_locked(&self, session: &str, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while !self.is_locked(session)? {
+            if Instant::now() >= deadline {
+                bail!("the screen did not lock within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
     }
 
     /// Wait until the desktop has left its lock screen: only then does it
@@ -266,6 +289,25 @@ mod tests {
         // Removing twice is not an error.
         reg.remove(10).unwrap();
         assert_eq!(reg.live_count(all).unwrap(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_server_or_watcher_changes_the_lock_at_a_time() {
+        let dir = temp("exclusive");
+        let held = Registry::at(&dir).exclusive().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = dir.clone();
+        let thread = std::thread::spawn(move || {
+            let _held = Registry::at(&other).exclusive().unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread.join().unwrap();
+        // The file it locks is not counted as a server.
+        assert_eq!(Registry::at(&dir).live_count(|_, _| true).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

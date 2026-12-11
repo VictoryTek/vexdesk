@@ -37,8 +37,7 @@ What to know:
 - With key-only SSH logins no password is typed at all.
 - Locking the screen at the host during a session ends the session. A viewer
   that reconnects unlocks it again.
-- A viewer connecting in the moment the last server locks may be refused; its
-  next attempt unlocks.
+- A development server (`--listen`) never unlocks: nobody logs in to it.
 - The watcher is installed by the Nix package. The Arch package does not
   install it, so there the screen stays locked.
 

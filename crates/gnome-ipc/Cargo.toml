@@ -13,3 +13,4 @@ workspace = true
 anyhow.workspace = true
 zbus = "5"
 nix.workspace = true
+rustix.workspace = true

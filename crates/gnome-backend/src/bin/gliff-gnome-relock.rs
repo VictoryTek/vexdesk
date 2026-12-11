@@ -23,6 +23,11 @@ fn main() -> Result<()> {
     }
 
     let registry = Registry::at(Path::new(registry));
+    // A server that starts now waits until this is decided and done. Without
+    // the wait the screen is still locked below.
+    let _exclusive = registry
+        .exclusive()
+        .map_err(|e| eprintln!("cannot lock the unlock registry: {e}"));
     // When the others cannot be counted, locking is the safe side.
     let left = registry
         .remove(pid)
@@ -32,7 +37,9 @@ fn main() -> Result<()> {
             0
         });
     if lock::should_lock(left) {
-        Logind::connect()?.lock(session)?;
+        let logind = Logind::connect()?;
+        logind.lock(session)?;
+        logind.wait_locked(session, Duration::from_secs(5))?;
     }
     Ok(())
 }

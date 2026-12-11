@@ -27,7 +27,7 @@ const UNLOCK_TIMEOUT: Duration = Duration::from_secs(10);
 /// was; the error is for a screen that was asked to unlock and did not.
 pub fn prepare(desktop: &GraphicalSession) -> Result<()> {
     let setting = std::env::var("GLIFF_GNOME_UNLOCK").ok();
-    if !lock::enabled(setting.as_deref()) {
+    if !lock::enabled(setting.as_deref()) || !behind_a_login(std::env::args_os()) {
         return Ok(());
     }
     let (logind, hold) = match hold(desktop) {
@@ -46,12 +46,23 @@ pub fn prepare(desktop: &GraphicalSession) -> Result<()> {
     logind.wait_unlocked(&desktop.id, &conn, UNLOCK_TIMEOUT)
 }
 
+/// Whether the client had to log in to reach this server, which is what
+/// stands in for the screen's password. `--listen` takes anyone.
+fn behind_a_login(args: impl IntoIterator<Item = OsString>) -> bool {
+    !args.into_iter().any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg == "--listen" || arg.starts_with("--listen=")
+    })
+}
+
 /// Decide what this server does about the lock and, if it needs the screen
 /// unlocked, register it and start its watcher.
 fn hold(desktop: &GraphicalSession) -> Result<(Logind, Hold)> {
     let logind = Logind::connect()?;
     let dir = desktop.runtime_dir.join("gliff/unlock");
     let registry = Registry::at(&dir);
+    // Until our watcher runs, no other watcher may count us and then not lock.
+    let _exclusive = registry.exclusive().context("lock the unlock registry")?;
     let hold = lock::decide(
         logind.is_locked(&desktop.id)?,
         registry.live_count(lock::is_running)?,
@@ -121,6 +132,18 @@ fn relock_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_server_behind_a_login_unlocks() {
+        let behind = |args: &[&str]| behind_a_login(args.iter().map(OsString::from));
+        // ssh starts it with --stdio, which is also what no transport means.
+        assert!(behind(&["gliff-server", "--stdio"]));
+        assert!(behind(&["gliff-server"]));
+        assert!(behind(&["gliff-server", "--output", "DP-1"]));
+        // A development listener asks nobody who they are.
+        assert!(!behind(&["gliff-server", "--listen", "127.0.0.1:9000"]));
+        assert!(!behind(&["gliff-server", "--listen=127.0.0.1:9000"]));
+    }
 
     #[test]
     fn the_watcher_is_a_user_unit_of_its_own() {

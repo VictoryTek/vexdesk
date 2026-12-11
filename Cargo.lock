@@ -1647,6 +1647,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "nix",
+ "rustix 1.1.4",
  "zbus",
 ]
 
