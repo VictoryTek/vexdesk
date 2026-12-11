@@ -314,6 +314,11 @@ struct Ticket {
 }
 
 impl Ticket {
+    /// The serve never began, as the file did not open.
+    fn fail(self, e: &io::Error) {
+        let _ = self.end.send(Err(failure(e)));
+    }
+
     fn count<S: ChunkSource>(self, source: S) -> Sent<S> {
         Sent {
             source,
@@ -340,7 +345,7 @@ impl<S: ChunkSource> ChunkSource for Sent<S> {
             }
             Ok(None) => Some(Ok(())),
             // The engine only logs the error, so the job gets its own copy.
-            Err(e) => Some(Err(io::Error::new(e.kind(), e.to_string()))),
+            Err(e) => Some(Err(failure(e))),
         };
         if let Some(end) = end {
             if let Some(tx) = self.end.take() {
@@ -349,6 +354,12 @@ impl<S: ChunkSource> ChunkSource for Sent<S> {
         }
         chunk
     }
+}
+
+/// A source's error as its paste's job gets it: never a broken pipe, which
+/// would read as the Machine giving the paste up.
+fn failure(e: &io::Error) -> io::Error {
+    io::Error::other(e.to_string())
 }
 
 /// True once a serve sent everything. One cut off, by the Machine or by a new
@@ -582,6 +593,7 @@ impl Bridge {
                         Err(e) => {
                             tracing::warn!(id, path = %path.display(), error = %e, "clipboard file open failed");
                             transfers.refuse(id);
+                            ticket.fail(&e);
                         }
                     }
                 });
@@ -1807,16 +1819,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn a_file_that_cannot_be_read_fails_the_paste_to_the_machine() {
+    /// The Machine asks for `a.bin` after `spoil` got at it: the paste fails.
+    fn spoiled_file_fails_the_paste(name: &str, spoil: fn(&std::path::Path)) {
         let rt = rt();
-        let dir = test_dir("outgoing-unreadable");
+        let dir = test_dir(name);
         LocalSet::new().block_on(&rt, async {
             let (bridge, mut out, mut reports, serial) = copied_files(&dir).await;
-            // Gone since the copy; a folder in its place opens but cannot be
-            // read.
-            std::fs::remove_file(dir.join("a.bin")).unwrap();
-            std::fs::create_dir(dir.join("a.bin")).unwrap();
+            spoil(&dir.join("a.bin"));
             request(&bridge, 2, serial, 0);
             assert!(matches!(
                 out.recv().await,
@@ -1826,6 +1835,20 @@ mod tests {
             assert!(matches!(p.state, State::Failed(_)), "{p:?}");
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_gone_since_the_copy_fails_the_paste_to_the_machine() {
+        spoiled_file_fails_the_paste("outgoing-gone", |f| std::fs::remove_file(f).unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_paste_to_the_machine() {
+        // A folder in its place: Windows refuses to open it, Linux to read it.
+        spoiled_file_fails_the_paste("outgoing-unreadable", |f| {
+            std::fs::remove_file(f).unwrap();
+            std::fs::create_dir(f).unwrap();
+        });
     }
 
     #[test]
