@@ -293,6 +293,40 @@ impl Ui {
     }
 }
 
+/// How long the Machine is given to take copied files that were just offered
+/// before the Ctrl+V that follows is sent.
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
+
+/// Spots the input that pastes: Ctrl+V. Nothing else does, as the Machine
+/// starts fetching copied files as soon as they are on offer, and a menu
+/// opened by a click would have to be given them before it is known to be
+/// used for Paste. Codes are evdev's.
+#[derive(Default)]
+struct PasteIntent {
+    ctrl: u8,
+}
+
+impl PasteIntent {
+    const CTRL: [u32; 2] = [29, 97];
+    const V: u32 = 47;
+
+    /// Take note of `m`, and say whether it starts a paste.
+    fn is_paste(&mut self, m: &ClientMsg) -> bool {
+        let ClientMsg::Key { keycode, pressed } = *m else {
+            return false;
+        };
+        if Self::CTRL.contains(&keycode) {
+            self.ctrl = if pressed {
+                self.ctrl.saturating_add(1)
+            } else {
+                self.ctrl.saturating_sub(1)
+            };
+            return false;
+        }
+        pressed && keycode == Self::V && self.ctrl > 0
+    }
+}
+
 /// The session's two ends of the clipboard thread, and whether its tab is
 /// shown, which decides if the local clipboard is offered.
 pub struct ClipLink {
@@ -596,10 +630,18 @@ where
     let (ui_gone_tx, mut ui_gone) = tokio::sync::oneshot::channel::<()>();
     {
         let out_tx = out_tx.clone();
-        tokio::spawn(async move {
+        let bridge = bridge.clone();
+        tokio::task::spawn_local(async move {
+            let mut intent = PasteIntent::default();
             while let Some(m) = input.recv().await {
                 if matches!(m, ClientMsg::Locks { .. }) && !server_locks {
                     continue;
+                }
+                // Copied files go to the Machine only when a paste is about
+                // to happen; it then needs a moment to take them before the
+                // Ctrl+V reaches it.
+                if intent.is_paste(&m) && bridge.as_ref().is_some_and(|b| b.release_files()) {
+                    tokio::time::sleep(RELEASE_WAIT).await;
                 }
                 if out_tx.send((m, Bytes::new())).is_err() {
                     return;
@@ -897,6 +939,33 @@ mod tests {
 
     const US: &str = "00000409";
     const GERMAN: &str = "00000407";
+
+    #[test]
+    fn only_ctrl_v_is_a_paste() {
+        let mut i = PasteIntent::default();
+        let key = |keycode, pressed| ClientMsg::Key { keycode, pressed };
+        // V alone is typing; with Ctrl it pastes, and not once Ctrl is up.
+        assert!(!i.is_paste(&key(47, true)));
+        assert!(!i.is_paste(&key(29, true)));
+        assert!(i.is_paste(&key(47, true)));
+        assert!(!i.is_paste(&key(47, false)));
+        assert!(!i.is_paste(&key(29, false)));
+        assert!(!i.is_paste(&key(47, true)));
+        // The right Ctrl too.
+        assert!(!i.is_paste(&key(97, true)));
+        assert!(i.is_paste(&key(47, true)));
+        assert!(!i.is_paste(&key(97, false)));
+        // Not Shift+Insert, nor a click.
+        assert!(!i.is_paste(&key(54, true)));
+        assert!(!i.is_paste(&key(110, true)));
+        for button in [272, 273] {
+            let click = ClientMsg::PointerButton {
+                button,
+                pressed: true,
+            };
+            assert!(!i.is_paste(&click));
+        }
+    }
 
     #[test]
     fn the_stats_line_reads_as_on_linux() {
@@ -1647,7 +1716,9 @@ mod tests {
             server.accept(320, 240).await;
             assert!(matches!(window.event().await, UiEvent::Connected { .. }));
 
-            // A file copied in Explorer is offered and served from disk.
+            // A file copied in Explorer is not offered at once: the Machine
+            // would start fetching it as soon as anything there looks at its
+            // clipboard. Ctrl+V offers it, and then it is served from disk.
             window.clipboard(FromWin::Local {
                 text: false,
                 image: false,
@@ -1655,14 +1726,29 @@ mod tests {
                 files: vec![dir.join("a.txt")],
                 seen_server: 0,
             });
+            let ClientMsg::ClipboardOffer { files: none, .. } = server.recv().await else {
+                panic!("no offer of the copy");
+            };
+            assert!(none.is_empty());
+            for (keycode, pressed) in [(29, true), (47, true)] {
+                window.input(ClientMsg::Key { keycode, pressed });
+            }
+            // The offer goes out before the V does.
+            let offer = loop {
+                match server.recv().await {
+                    ClientMsg::Key { keycode: 47, .. } => panic!("V came before the files"),
+                    m @ ClientMsg::ClipboardOffer { .. } => break m,
+                    _ => {}
+                }
+            };
             let ClientMsg::ClipboardOffer {
                 serial,
                 mime_types,
                 files,
                 ..
-            } = server.recv().await
+            } = offer
             else {
-                panic!("no offer of the file");
+                unreachable!()
             };
             assert!(mime_types.is_empty());
             let a = ClipboardFile {
