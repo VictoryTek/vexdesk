@@ -297,15 +297,13 @@ impl Ui {
 /// before the paste key or click that follows is sent.
 const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
-/// Spots the input that pastes: Ctrl+V, Shift+Insert, or a left click after
-/// a right click (a menu's Paste, as far as can be told from here; Escape
-/// drops the right click). Codes are evdev's.
+/// Spots the input that pastes: Ctrl+V, Shift+Insert, or a right click. A
+/// menu decides whether its Paste is enabled as it opens, so the files have
+/// to be on offer by then, not at the click on Paste. Codes are evdev's.
 #[derive(Default)]
 struct PasteIntent {
     ctrl: u8,
     shift: u8,
-    /// A right click opened a menu that has not been clicked yet.
-    menu: bool,
 }
 
 impl PasteIntent {
@@ -313,8 +311,6 @@ impl PasteIntent {
     const SHIFT: [u32; 2] = [42, 54];
     const V: u32 = 47;
     const INSERT: u32 = 110;
-    const ESC: u32 = 1;
-    const BTN_LEFT: u32 = 272;
     const BTN_RIGHT: u32 = 273;
 
     /// Take note of `m`, and say whether it starts a paste.
@@ -333,25 +329,12 @@ impl PasteIntent {
                 } else if Self::SHIFT.contains(&keycode) {
                     count(&mut self.shift, pressed);
                 } else if pressed {
-                    if keycode == Self::ESC {
-                        self.menu = false;
-                    }
                     return (keycode == Self::V && self.ctrl > 0)
                         || (keycode == Self::INSERT && self.shift > 0);
                 }
                 false
             }
-            ClientMsg::PointerButton {
-                button,
-                pressed: true,
-            } => match button {
-                Self::BTN_RIGHT => {
-                    self.menu = true;
-                    false
-                }
-                Self::BTN_LEFT => std::mem::take(&mut self.menu),
-                _ => false,
-            },
+            ClientMsg::PointerButton { button, pressed } => pressed && button == Self::BTN_RIGHT,
             _ => false,
         }
     }
@@ -971,7 +954,7 @@ mod tests {
     const GERMAN: &str = "00000407";
 
     #[test]
-    fn paste_keys_and_a_click_after_a_right_click_are_pastes() {
+    fn paste_keys_and_a_right_click_are_pastes() {
         let mut i = PasteIntent::default();
         let key = |keycode, pressed| ClientMsg::Key { keycode, pressed };
         let click = |button| ClientMsg::PointerButton {
@@ -988,16 +971,9 @@ mod tests {
         assert!(!i.is_paste(&key(54, true)));
         assert!(i.is_paste(&key(110, true)));
         assert!(!i.is_paste(&key(54, false)));
-        // A left click alone, or a right click alone, is not.
+        // A right click opens a menu with Paste in it; a left click does not.
         assert!(!i.is_paste(&click(272)));
-        assert!(!i.is_paste(&click(273)));
-        // The click after a right click is, once.
-        assert!(i.is_paste(&click(272)));
-        assert!(!i.is_paste(&click(272)));
-        // Escape closes the menu.
-        assert!(!i.is_paste(&click(273)));
-        assert!(!i.is_paste(&key(1, true)));
-        assert!(!i.is_paste(&click(272)));
+        assert!(i.is_paste(&click(273)));
     }
 
     #[test]
