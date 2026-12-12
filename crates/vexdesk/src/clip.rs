@@ -14,6 +14,12 @@
 //! out a stream per file (`CFSTR_FILECONTENTS`) that fetches it only when
 //! read, so a copy alone fetches nothing.
 //!
+//! Copied files are the exception to "offers go out at once": the Machine
+//! starts fetching a file offer as soon as anything there looks at its
+//! clipboard (GNOME Files does on focus), paste or not, and that cannot be
+//! changed on its side. So the files are held, and offered when the input
+//! shows a paste is coming (see `net::PasteIntent`); a Cancel takes them back.
+//!
 //! A paste that takes a while shows in the Machine's tab with a Cancel,
 //! whichever way it goes.
 //!
@@ -372,6 +378,15 @@ async fn served(end: ServeEnd) -> Result<bool, TransferError> {
 }
 
 /// The session's half: runs the transfer engine for the clipboard thread.
+/// Copied files waiting for a paste, and the rest of their offer.
+struct Held {
+    text: bool,
+    image: bool,
+    html: bool,
+    files: LocalFiles,
+    seen_server: u32,
+}
+
 pub struct Bridge {
     transfers: Transfers,
     win: WinTx,
@@ -382,6 +397,10 @@ pub struct Bridge {
     /// What that offer holds, and the files behind it.
     local_kinds: Cell<Kinds>,
     local_files: RefCell<LocalFiles>,
+    /// Copied files, listed but not offered: the Machine starts fetching them
+    /// as soon as anything there looks at its clipboard, paste or not, so
+    /// they go out only on [`Bridge::release_files`].
+    held: RefCell<Option<Held>>,
     /// Bumped by every revocation, so files still being listed for an offer
     /// are not offered once something newer has happened.
     generation: Cell<u64>,
@@ -415,6 +434,7 @@ impl Bridge {
             local_serial: Rc::new(Cell::new(None)),
             local_kinds: Cell::new(Kinds::default()),
             local_files: RefCell::default(),
+            held: RefCell::default(),
             generation: Cell::new(0),
             last_serial: Cell::new(0),
             remote: RefCell::new(None),
@@ -435,7 +455,9 @@ impl Bridge {
             }
         }
         let mut sending = self.sending.borrow_mut();
-        if matches!(&*sending, FilePaste::Job { job, .. } if self.running.borrow().contains(job)) {
+        let was_sending =
+            matches!(&*sending, FilePaste::Job { job, .. } if self.running.borrow().contains(job));
+        if was_sending {
             *sending = FilePaste::Stopped;
         }
         drop(sending);
@@ -446,6 +468,53 @@ impl Bridge {
         // After the jobs, so they end as cancelled by us. The Machine is told
         // it was a cancel, so it does not report the paste as failed.
         self.transfers.cancel_serving();
+        if was_sending {
+            self.withdraw_files();
+        }
+    }
+
+    /// Take the copied files off the Machine, or its next look at its
+    /// clipboard would start the paste again, and hold them for the next one.
+    fn withdraw_files(&self) {
+        let kinds = self.local_kinds.get();
+        if !kinds.files {
+            return;
+        }
+        let files = std::mem::take(&mut *self.local_files.borrow_mut());
+        let seen_server = self.remote.borrow().as_ref().map_or(0, |o| o.serial);
+        self.revoke_local();
+        self.publish(
+            kinds.text,
+            kinds.image,
+            kinds.html,
+            LocalFiles::default(),
+            seen_server,
+        );
+        *self.held.borrow_mut() = Some(Held {
+            text: kinds.text,
+            image: kinds.image,
+            html: kinds.html,
+            files,
+            seen_server,
+        });
+    }
+
+    /// The user is about to paste (a paste key, or a click for a menu): offer
+    /// the copied files the Machine has not been told of. Returns whether it
+    /// offered any, so the caller can give the Machine a moment to take them
+    /// before the key reaches it.
+    pub fn release_files(&self) -> bool {
+        let Some(held) = self.held.take() else {
+            return false;
+        };
+        self.publish(
+            held.text,
+            held.image,
+            held.html,
+            held.files,
+            held.seen_server,
+        );
+        true
     }
 
     /// Run a paste as a job the tab can show and cancel.
@@ -494,6 +563,7 @@ impl Bridge {
     /// Nothing offered earlier stays readable: refuse new requests against
     /// it and stop what is being served.
     fn revoke_local(&self) {
+        self.held.take();
         self.local_serial.set(None);
         self.generation.set(self.generation.get().wrapping_add(1));
         self.transfers.abort_serving();
@@ -717,8 +787,19 @@ impl Bridge {
                     LocalFiles::default()
                 }
             };
-            if this.generation.get() == generation {
-                this.publish(text, image, html, listed, seen_server);
+            if this.generation.get() != generation {
+                return;
+            }
+            // The rest goes out now; the files wait for a paste.
+            this.publish(text, image, html, LocalFiles::default(), seen_server);
+            if !listed.entries.is_empty() {
+                *this.held.borrow_mut() = Some(Held {
+                    text,
+                    image,
+                    html,
+                    files: listed,
+                    seen_server,
+                });
             }
         });
     }
@@ -1711,9 +1792,16 @@ mod tests {
             files,
             seen_server: 0,
         });
-        let Some((ClipboardMsg::Offer { serial, .. }, _)) = out_rx.recv().await else {
+        // The files wait for a paste, and the offer without them comes first.
+        let Some((ClipboardMsg::Offer { files: none, .. }, _)) = out_rx.recv().await else {
+            panic!("the copy is not offered");
+        };
+        assert!(none.is_empty(), "files go out before any paste");
+        assert!(bridge.release_files());
+        let Some((ClipboardMsg::Offer { serial, files, .. }, _)) = out_rx.recv().await else {
             panic!("the files are not offered");
         };
+        assert_eq!(files.len(), 2);
         (bridge, out_rx, reports, serial)
     }
 
@@ -1787,6 +1875,59 @@ mod tests {
     }
 
     #[test]
+    fn files_are_released_once_per_copy() {
+        let rt = rt();
+        let dir = test_dir("released-once");
+        LocalSet::new().block_on(&rt, async {
+            let (bridge, mut out, _reports, _) = copied_files(&dir).await;
+            assert!(!bridge.release_files());
+            assert!(out.try_recv().is_err());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancel_takes_the_files_off_the_machine_until_the_next_paste() {
+        let rt = rt();
+        let dir = test_dir("cancel-withdraws");
+        LocalSet::new().block_on(&rt, async {
+            let (bridge, mut out, mut reports, serial) = copied_files(&dir).await;
+            request(&bridge, 2, serial, 0);
+            let _ = report(&mut reports).await;
+            bridge.cancel_pastes();
+            // A withdrawing offer follows the abort of the file being sent.
+            let withdrawn = loop {
+                if let Some((
+                    ClipboardMsg::Offer {
+                        files, mime_types, ..
+                    },
+                    _,
+                )) = out.recv().await
+                {
+                    break (files, mime_types);
+                }
+            };
+            assert!(withdrawn.0.is_empty() && withdrawn.1.is_empty());
+            // The next paste offers them again, under a new serial.
+            assert!(bridge.release_files());
+            let Some((
+                ClipboardMsg::Offer {
+                    serial: again,
+                    files,
+                    ..
+                },
+                _,
+            )) = out.recv().await
+            else {
+                panic!("no new offer");
+            };
+            assert_ne!(again, serial);
+            assert_eq!(files.len(), 2);
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cancel_stops_a_paste_to_the_machine() {
         let rt = rt();
         let dir = test_dir("outgoing-cancel");
@@ -1802,7 +1943,8 @@ mod tests {
                 }
             };
             assert_eq!((id, last.state), (job, State::Cancelled));
-            // The file being sent is aborted, and the next one is refused.
+            // The file being sent is aborted, and the files are taken off the
+            // Machine, so it cannot ask for the next one.
             let aborted = |msg| matches!(msg, Some((ClipboardMsg::Cancel { .. }, _)));
             loop {
                 if aborted(out.recv().await) {
@@ -1810,8 +1952,21 @@ mod tests {
                 }
             }
             request(&bridge, 4, serial, 1);
-            assert!(aborted(out.recv().await));
-            // A new paste starts at the first file again.
+            loop {
+                if matches!(out.recv().await, Some((ClipboardMsg::Abort { id: 4 }, _))) {
+                    break;
+                }
+            }
+            // A new paste offers them again, and starts at the first file.
+            while out.try_recv().is_ok() {}
+            assert!(bridge.release_files());
+            let serial = loop {
+                if let Some((ClipboardMsg::Offer { serial, files, .. }, _)) = out.recv().await {
+                    if !files.is_empty() {
+                        break serial;
+                    }
+                }
+            };
             request(&bridge, 6, serial, 0);
             assert!(matches!(
                 out.recv().await,
