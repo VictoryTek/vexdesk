@@ -17,8 +17,8 @@
 //! Copied files are the exception to "offers go out at once": the Machine
 //! starts fetching a file offer as soon as anything there looks at its
 //! clipboard (GNOME Files does on focus), paste or not, and that cannot be
-//! changed on its side. So the files are held, and offered when the input
-//! shows a paste is coming (see `net::PasteIntent`); a Cancel takes them back.
+//! changed on its side. So the files are held, and offered on Ctrl+V (see
+//! `net::PasteIntent`); a Cancel takes them back.
 //!
 //! A paste that takes a while shows in the Machine's tab with a Cancel,
 //! whichever way it goes.

@@ -297,46 +297,33 @@ impl Ui {
 /// before the paste key or click that follows is sent.
 const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
-/// Spots the input that pastes: Ctrl+V, Shift+Insert, or a right click. A
-/// menu decides whether its Paste is enabled as it opens, so the files have
-/// to be on offer by then, not at the click on Paste. Codes are evdev's.
+/// Spots the input that pastes: Ctrl+V. Nothing else does, as the Machine
+/// starts fetching copied files as soon as they are on offer, and a menu
+/// opened by a click would have to be given them before it is known to be
+/// used for Paste. Codes are evdev's.
 #[derive(Default)]
 struct PasteIntent {
     ctrl: u8,
-    shift: u8,
 }
 
 impl PasteIntent {
     const CTRL: [u32; 2] = [29, 97];
-    const SHIFT: [u32; 2] = [42, 54];
     const V: u32 = 47;
-    const INSERT: u32 = 110;
-    const BTN_RIGHT: u32 = 273;
 
     /// Take note of `m`, and say whether it starts a paste.
     fn is_paste(&mut self, m: &ClientMsg) -> bool {
-        fn count(n: &mut u8, pressed: bool) {
-            *n = if pressed {
-                n.saturating_add(1)
+        let ClientMsg::Key { keycode, pressed } = *m else {
+            return false;
+        };
+        if Self::CTRL.contains(&keycode) {
+            self.ctrl = if pressed {
+                self.ctrl.saturating_add(1)
             } else {
-                n.saturating_sub(1)
+                self.ctrl.saturating_sub(1)
             };
+            return false;
         }
-        match *m {
-            ClientMsg::Key { keycode, pressed } => {
-                if Self::CTRL.contains(&keycode) {
-                    count(&mut self.ctrl, pressed);
-                } else if Self::SHIFT.contains(&keycode) {
-                    count(&mut self.shift, pressed);
-                } else if pressed {
-                    return (keycode == Self::V && self.ctrl > 0)
-                        || (keycode == Self::INSERT && self.shift > 0);
-                }
-                false
-            }
-            ClientMsg::PointerButton { button, pressed } => pressed && button == Self::BTN_RIGHT,
-            _ => false,
-        }
+        pressed && keycode == Self::V && self.ctrl > 0
     }
 }
 
@@ -954,26 +941,30 @@ mod tests {
     const GERMAN: &str = "00000407";
 
     #[test]
-    fn paste_keys_and_a_right_click_are_pastes() {
+    fn only_ctrl_v_is_a_paste() {
         let mut i = PasteIntent::default();
         let key = |keycode, pressed| ClientMsg::Key { keycode, pressed };
-        let click = |button| ClientMsg::PointerButton {
-            button,
-            pressed: true,
-        };
         // V alone is typing; with Ctrl it pastes, and not once Ctrl is up.
         assert!(!i.is_paste(&key(47, true)));
         assert!(!i.is_paste(&key(29, true)));
         assert!(i.is_paste(&key(47, true)));
+        assert!(!i.is_paste(&key(47, false)));
         assert!(!i.is_paste(&key(29, false)));
         assert!(!i.is_paste(&key(47, true)));
-        // Shift+Insert.
+        // The right Ctrl too.
+        assert!(!i.is_paste(&key(97, true)));
+        assert!(i.is_paste(&key(47, true)));
+        assert!(!i.is_paste(&key(97, false)));
+        // Not Shift+Insert, nor a click.
         assert!(!i.is_paste(&key(54, true)));
-        assert!(i.is_paste(&key(110, true)));
-        assert!(!i.is_paste(&key(54, false)));
-        // A right click opens a menu with Paste in it; a left click does not.
-        assert!(!i.is_paste(&click(272)));
-        assert!(i.is_paste(&click(273)));
+        assert!(!i.is_paste(&key(110, true)));
+        for button in [272, 273] {
+            let click = ClientMsg::PointerButton {
+                button,
+                pressed: true,
+            };
+            assert!(!i.is_paste(&click));
+        }
     }
 
     #[test]
