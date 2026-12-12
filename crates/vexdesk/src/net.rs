@@ -294,7 +294,7 @@ impl Ui {
 }
 
 /// How long the Machine is given to take copied files that were just offered
-/// before the paste key or click that follows is sent.
+/// before the Ctrl+V that follows is sent.
 const RELEASE_WAIT: Duration = Duration::from_millis(250);
 
 /// Spots the input that pastes: Ctrl+V. Nothing else does, as the Machine
@@ -639,7 +639,7 @@ where
                 }
                 // Copied files go to the Machine only when a paste is about
                 // to happen; it then needs a moment to take them before the
-                // key or click that pastes reaches it.
+                // Ctrl+V reaches it.
                 if intent.is_paste(&m) && bridge.as_ref().is_some_and(|b| b.release_files()) {
                     tokio::time::sleep(RELEASE_WAIT).await;
                 }

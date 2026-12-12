@@ -72,6 +72,13 @@ pub const HTML_MIME: &str = "text/html";
 /// to be opened (by Windows, or asked for by the Machine) before the paste
 /// counts as over.
 const STREAM_GRACE: Duration = Duration::from_secs(5);
+/// How long released files stay on offer with no file asked for (Ctrl+V went
+/// to something that does not paste files) before they are held again, or
+/// the Machine's next look at its clipboard would start the transfer.
+#[cfg(not(test))]
+const RELEASE_IDLE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const RELEASE_IDLE: Duration = Duration::from_millis(100);
 
 /// What a clipboard offer holds, of the kinds forwarded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -377,7 +384,6 @@ async fn served(end: ServeEnd) -> Result<bool, TransferError> {
     }
 }
 
-/// The session's half: runs the transfer engine for the clipboard thread.
 /// Copied files waiting for a paste, and the rest of their offer.
 struct Held {
     text: bool,
@@ -387,6 +393,7 @@ struct Held {
     seen_server: u32,
 }
 
+/// The session's half: runs the transfer engine for the clipboard thread.
 pub struct Bridge {
     transfers: Transfers,
     win: WinTx,
@@ -401,6 +408,11 @@ pub struct Bridge {
     /// as soon as anything there looks at its clipboard, paste or not, so
     /// they go out only on [`Bridge::release_files`].
     held: RefCell<Option<Held>>,
+    /// Files the Machine has asked for, ever; tells a release that was used.
+    file_requests: Cell<u32>,
+    /// The serial of the file offer a Cancel took back: a request that was
+    /// already on its way is answered as cancelled, not refused.
+    withdrawn: Cell<Option<u32>>,
     /// Bumped by every revocation, so files still being listed for an offer
     /// are not offered once something newer has happened.
     generation: Cell<u64>,
@@ -435,6 +447,8 @@ impl Bridge {
             local_kinds: Cell::new(Kinds::default()),
             local_files: RefCell::default(),
             held: RefCell::default(),
+            file_requests: Cell::new(0),
+            withdrawn: Cell::new(None),
             generation: Cell::new(0),
             last_serial: Cell::new(0),
             remote: RefCell::new(None),
@@ -482,6 +496,7 @@ impl Bridge {
         }
         let files = std::mem::take(&mut *self.local_files.borrow_mut());
         let seen_server = self.remote.borrow().as_ref().map_or(0, |o| o.serial);
+        self.withdrawn.set(self.local_serial.get());
         self.revoke_local();
         self.publish(
             kinds.text,
@@ -499,11 +514,12 @@ impl Bridge {
         });
     }
 
-    /// The user is about to paste (a paste key, or a click for a menu): offer
-    /// the copied files the Machine has not been told of. Returns whether it
-    /// offered any, so the caller can give the Machine a moment to take them
-    /// before the key reaches it.
-    pub fn release_files(&self) -> bool {
+    /// The user is about to paste (Ctrl+V): offer the copied files the
+    /// Machine has not been told of. Returns whether it offered any, so the
+    /// caller can give the Machine a moment to take them before the key
+    /// reaches it. Unless the Machine then asks for a file, they are held
+    /// again after [`RELEASE_IDLE`].
+    pub fn release_files(self: &Rc<Self>) -> bool {
         let Some(held) = self.held.take() else {
             return false;
         };
@@ -514,6 +530,15 @@ impl Bridge {
             held.files,
             held.seen_server,
         );
+        let serial = self.local_serial.get();
+        let requests = self.file_requests.get();
+        let this = Rc::clone(self);
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep(RELEASE_IDLE).await;
+            if this.local_serial.get() == serial && this.file_requests.get() == requests {
+                this.withdraw_files();
+            }
+        });
         true
     }
 
@@ -626,8 +651,16 @@ impl Bridge {
         let kinds = self.local_kinds.get();
         if self.local_serial.get() != Some(serial) {
             tracing::debug!(id, serial, "clipboard request refused");
-            self.transfers.refuse(id);
+            if self.withdrawn.get() == Some(serial) {
+                self.transfers.refuse_cancelled(id);
+            } else {
+                self.transfers.refuse(id);
+            }
             return;
+        }
+        if matches!(item, ClipboardItem::File(_)) {
+            self.file_requests
+                .set(self.file_requests.get().wrapping_add(1));
         }
         match &item {
             ClipboardItem::Mime(m) if kinds.text && is_text_mime(m) => {
@@ -1875,6 +1908,47 @@ mod tests {
     }
 
     #[test]
+    fn released_files_are_held_again_when_nothing_asks_for_them() {
+        let rt = rt();
+        let dir = test_dir("release-idle");
+        LocalSet::new().block_on(&rt, async {
+            let (bridge, mut out, _reports, _) = copied_files(&dir).await;
+            tokio::time::sleep(RELEASE_IDLE * 3).await;
+            let Some((
+                ClipboardMsg::Offer {
+                    files, mime_types, ..
+                },
+                _,
+            )) = out.recv().await
+            else {
+                panic!("the files were not taken back");
+            };
+            assert!(files.is_empty() && mime_types.is_empty());
+            // And a later paste offers them again.
+            assert!(bridge.release_files());
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn released_files_that_are_asked_for_stay_on_offer() {
+        let rt = rt();
+        let dir = test_dir("release-used");
+        LocalSet::new().block_on(&rt, async {
+            let (bridge, mut out, _reports, serial) = copied_files(&dir).await;
+            request(&bridge, 2, serial, 0);
+            tokio::time::sleep(RELEASE_IDLE * 3).await;
+            while let Ok((m, _)) = out.try_recv() {
+                assert!(
+                    !matches!(m, ClipboardMsg::Offer { .. }),
+                    "withdrawn mid-paste"
+                );
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn files_are_released_once_per_copy() {
         let rt = rt();
         let dir = test_dir("released-once");
@@ -1953,7 +2027,7 @@ mod tests {
             }
             request(&bridge, 4, serial, 1);
             loop {
-                if matches!(out.recv().await, Some((ClipboardMsg::Abort { id: 4 }, _))) {
+                if matches!(out.recv().await, Some((ClipboardMsg::Cancel { id: 4 }, _))) {
                     break;
                 }
             }
