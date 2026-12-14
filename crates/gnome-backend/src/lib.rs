@@ -205,6 +205,11 @@ impl GnomeBackend {
     }
 }
 
+/// Mutter names the monitors of its virtual outputs `Meta-<n>`.
+fn is_virtual_connector(connector: &str) -> bool {
+    connector.starts_with("Meta-")
+}
+
 impl Backend for GnomeBackend {
     // A user has one GNOME session at a time.
     fn name_scope(&self) -> String {
@@ -226,19 +231,22 @@ impl Backend for GnomeBackend {
             .collect();
         Ok(mutter::monitors(&self.conn)?
             .into_iter()
-            .map(|m| OutputInfo {
-                name: ours
-                    .get(&(m.connector.clone(), m.serial.clone()))
-                    .cloned()
-                    .unwrap_or(m.connector),
-                width: m.width,
-                height: m.height,
-                scale: m.scale as f32,
-                transform: m.transform as i32,
-                x: m.x,
-                y: m.y,
-                focused: m.primary,
-                disabled: false,
+            .map(|m| {
+                let name = ours.get(&(m.connector.clone(), m.serial.clone())).cloned();
+                // A virtual monitor that is not ours belongs to another
+                // server, possibly one that is exiting: do not mirror it.
+                let disabled = name.is_none() && is_virtual_connector(&m.connector);
+                OutputInfo {
+                    name: name.unwrap_or(m.connector),
+                    width: m.width,
+                    height: m.height,
+                    scale: m.scale as f32,
+                    transform: m.transform as i32,
+                    x: m.x,
+                    y: m.y,
+                    focused: m.primary,
+                    disabled,
+                }
             })
             .collect())
     }
@@ -477,6 +485,13 @@ impl ClipboardControl for GnomeClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutter_virtual_monitors_are_recognised_by_connector() {
+        assert!(is_virtual_connector("Meta-0"));
+        assert!(!is_virtual_connector("DP-1"));
+        assert!(!is_virtual_connector("eDP-1"));
+    }
 
     #[test]
     fn the_same_render_node_by_another_path_is_the_same_node() {
