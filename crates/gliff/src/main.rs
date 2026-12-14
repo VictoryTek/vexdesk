@@ -70,7 +70,8 @@ struct Cli {
     /// delay, and the remote pointer drawn into the picture trails it.
     #[arg(long)]
     show_local_pointer: bool,
-    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused one.
+    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused
+    /// one (which falls back to a headless output when no monitor is active).
     #[arg(long)]
     output: Option<String>,
     /// Hotkey that releases captured shortcuts and hands the keyboard back to

@@ -27,6 +27,13 @@ impl HyprBackend {
     }
 }
 
+#[cfg(test)]
+impl HyprBackend {
+    pub fn with_instance(instance: hypr_ipc::Instance, target: Target) -> Self {
+        Self { instance, target }
+    }
+}
+
 /// A timed-out request may still finish in the compositor. An explicit
 /// rejection must fail immediately instead of waiting for an unrelated output.
 fn creation_may_complete(error: &hypr_ipc::Error) -> bool {
