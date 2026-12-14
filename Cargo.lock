@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "gliff"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-backend"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "hypr-capture",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-probe"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-proto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "minicbor",
  "proptest",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-sw"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "gliff-proto",
  "openh264",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-transport"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "gliff-proto",
@@ -1539,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-va"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "pkg-config",
  "thiserror 2.0.20",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "gliff-vk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ash",
  "drm-fourcc",
@@ -1582,7 +1582,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gnome-backend"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "gnome-capture"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "drm-fourcc",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "gnome-clipboard"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gnome-ipc",
@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "gnome-input"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "gnome-capture",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "gnome-ipc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "nix",
@@ -1853,7 +1853,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hypr-capture"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop 0.14.4",
  "calloop-wayland-source",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-input"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop 0.14.4",
  "calloop-wayland-source",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-ipc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rustix 1.1.4",
  "serde",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "hypr-wl"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "calloop 0.14.4",
  "calloop-wayland-source",
@@ -4013,7 +4013,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vexdesk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
