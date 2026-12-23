@@ -147,6 +147,13 @@ with it until the viewer sends its layout again (the same applies to GNOME's
 per-window input sources, off by default, which switch the keymap on focus). `KeymapCapabilities` is
 declared but never filled in by Mutter 50, so it is not used. If Mutter refuses
 the call, or on Mutter 46 to 49, the keysym path below is used.
+Key repeat: Mutter repeats a held key from a virtual keyboard itself, and
+drops a second press of a key already down. A viewer with the `client-repeat`
+feature sends the repeats, so the installed keymap has repeat off on every key
+(the seat's, so the host's keyboard does not repeat either while the session
+runs) and a slow link cannot leave a key repeating. On the keysym path the
+keymap is the server's own, so Mutter still repeats and drops the viewer's
+repeated presses; a late release can leave a key repeating there.
 `GLIFF_GNOME_KEYSYMS=1` forces the keysym path. The layout probe checks the
 installed path and that the desktop's layout is back afterwards.
 
