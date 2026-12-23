@@ -427,7 +427,8 @@ impl Backend for GnomeBackend {
         })?;
         let extent = held.monitor()?.logical_size();
         let input = gnome_input::Input::new(held.session().input(), held.stream_path(), extent)
-            .with_server_keymap(self.server_keymap.clone());
+            .with_server_keymap(self.server_keymap.clone())
+            .with_disable_repeat(config.disable_repeat);
         // The layout the viewer said it has in its Hello.
         if let Some(keymap) = config.keymap.clone() {
             if let Err(e) = input.send(gnome_input::InputCmd::SetKeymap(keymap)) {

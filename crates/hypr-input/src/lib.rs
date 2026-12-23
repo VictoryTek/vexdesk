@@ -16,7 +16,7 @@ use calloop::channel::Sender;
 
 pub use clipboard::{Clipboard, ClipboardEvent, ClipboardSink};
 pub use hypr_wl::{OutputInfo, Target};
-pub use keymap::{key_name, keymap_from_names, KeymapNames};
+pub use keymap::{key_name, keymap_from_names, keymap_without_repeat, KeymapNames};
 pub use keymap_watch::{watch_keymap, KeymapSink};
 
 #[derive(Debug, thiserror::Error)]

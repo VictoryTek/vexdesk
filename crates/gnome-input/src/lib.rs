@@ -179,12 +179,27 @@ fn wayland_socket(runtime_dir: &Path) -> Option<std::path::PathBuf> {
     found.into_iter().next()
 }
 
+/// The viewer's keymap `text` as it goes on the seat: with key repeat off when
+/// `disable_repeat`, and as it is if that cannot be done.
+fn keymap_for_seat(text: &str, disable_repeat: bool) -> String {
+    if !disable_repeat {
+        return text.to_owned();
+    }
+    hypr_input::keymap_without_repeat(text).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cannot turn off key repeat in the keymap");
+        text.to_owned()
+    })
+}
+
 /// Sends [`InputCmd`]s to a started session.
 pub struct Input {
     port: InputPort,
     stream: String,
     state: Mutex<Translator>,
     server: ServerKeymap,
+    /// The client drives key repeat (`client-repeat`): the keymap installed on
+    /// the seat has repeat off, so Mutter does not repeat a held key itself.
+    disable_repeat: bool,
 }
 
 impl Input {
@@ -203,7 +218,22 @@ impl Input {
             stream: stream.into(),
             state: Mutex::new(translator),
             server: ServerKeymap::unknown(),
+            disable_repeat: false,
         }
+    }
+
+    /// The client sends key repeats itself: install the viewer's keymap with
+    /// repeat off, as the Hyprland input does. Only keymaps Mutter takes with
+    /// `SetKeymap` can; on the keysym path Mutter still repeats a held key, and
+    /// drops the client's repeated presses of it.
+    pub fn with_disable_repeat(mut self, on: bool) -> Self {
+        self.disable_repeat = on;
+        self
+    }
+
+    /// The keymap to install for the viewer's `text`.
+    fn seat_keymap(&self, text: &str) -> String {
+        keymap_for_seat(text, self.disable_repeat)
     }
 
     /// Give the seat its own keymap back, if the viewer's is installed. The
@@ -272,7 +302,7 @@ impl Input {
         let mut keymap_refused = None;
         let applied = calls.into_iter().try_for_each(|c| match c {
             Call::InstallKeymap(text) => {
-                let result = self.port.set_keymap(&text);
+                let result = self.port.set_keymap(&self.seat_keymap(&text));
                 if result.is_err() {
                     keymap_refused = Some(text);
                 }
@@ -314,7 +344,7 @@ impl Input {
             Call::Motion { x, y } => self.port.motion_absolute(&self.stream, x, y),
             Call::Axis { dx, dy, flags } => self.port.axis(dx, dy, flags),
             Call::AxisDiscrete { axis, steps } => self.port.axis_discrete(axis, steps),
-            Call::InstallKeymap(text) => self.port.set_keymap(&text),
+            Call::InstallKeymap(text) => self.port.set_keymap(&self.seat_keymap(&text)),
         }
     }
 }
@@ -331,6 +361,26 @@ impl Drop for Input {
 mod tests {
     use super::*;
     use xkbcommon::xkb;
+
+    #[test]
+    fn the_seat_keymap_has_no_repeat_only_when_the_client_repeats() {
+        let us = layout("us");
+        let repeats = |text: &str| {
+            let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let map = xkb::Keymap::new_from_string(
+                &ctx,
+                text.to_owned(),
+                xkb::KEYMAP_FORMAT_TEXT_V1,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .unwrap();
+            map.key_repeats(xkb::Keycode::new(38))
+        };
+        assert!(repeats(&keymap_for_seat(&us, false)));
+        assert!(!repeats(&keymap_for_seat(&us, true)));
+        // Text that is no keymap goes on as it is: Mutter then says no.
+        assert_eq!(keymap_for_seat("junk", true), "junk");
+    }
 
     fn layout(name: &str) -> String {
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);

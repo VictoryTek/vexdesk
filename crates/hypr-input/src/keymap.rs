@@ -29,6 +29,12 @@ pub fn keymap_from_names(names: &KeymapNames) -> Result<String> {
     Ok(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
 }
 
+/// The keymap `text` with auto-repeat off on every key, as text (format v1).
+/// For a compositor that repeats keys itself; the client then sends the repeats.
+pub fn keymap_without_repeat(text: &str) -> Result<String> {
+    Ok(KeyState::compile(text, true)?.text)
+}
+
 /// Name of the keysym `evdev_code` gives on its first level in the first
 /// layout, e.g. `Control_L`.
 pub fn key_name(text: &str, evdev_code: u32) -> Result<String> {
@@ -457,6 +463,25 @@ mod tests {
                 assert!(no_repeat.text.contains('ı'));
             }
         }
+    }
+
+    #[test]
+    fn keymap_without_repeat_returns_text_no_key_repeats() {
+        let text = keymap_from_names(&KeymapNames {
+            layout: "us".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = keymap_without_repeat(&text).unwrap();
+        let keymap = KeyState::from_text(&out).unwrap().keymap;
+        assert!(KeyState::from_text(&text)
+            .unwrap()
+            .keymap
+            .key_repeats(xkb::Keycode::new(39)));
+        for raw in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+            assert!(!keymap.key_repeats(xkb::Keycode::new(raw)));
+        }
+        assert!(keymap_without_repeat("not a keymap").is_err());
     }
 
     #[test]
