@@ -224,9 +224,8 @@ fn run() -> anyhow::Result<ExitCode> {
             if !app.options.share_clipboard {
                 tracing::info!("clipboard sharing is off");
             }
-            for machine in app.machines.restore() {
-                app.start(machine);
-            }
+            // Remembered Machines wait as tabs until one is clicked; only
+            // one named on the command line connects at once, as on Linux.
             if let Some(host) = cli.host {
                 app.connect(&host);
             }
