@@ -1399,7 +1399,8 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 // Presses winit invents when focus returns are not the
-                // user's; a held key repeats on the remote by itself.
+                // user's. A held key's repeats are sent on, because the server
+                // leaves repeating to the client (`client-repeat`).
                 tracing::debug!(
                     key = ?event.physical_key,
                     state = ?event.state,
@@ -1408,12 +1409,7 @@ impl ApplicationHandler<AppEvent> for App {
                     released = self.released,
                     "window key"
                 );
-                if is_synthetic
-                    || event.repeat
-                    || self.released
-                    || self.typing()
-                    || !self.on_session()
-                {
+                if is_synthetic || self.released || self.typing() || !self.on_session() {
                     return;
                 }
                 let PhysicalKey::Code(code) = event.physical_key else {
@@ -1428,7 +1424,8 @@ impl ApplicationHandler<AppEvent> for App {
                     return;
                 }
                 let changed = if pressed {
-                    self.pressed.insert(keycode)
+                    // A repeat is a press of a key already down.
+                    self.pressed.insert(keycode) || (event.repeat && grab::repeats(keycode))
                 } else {
                     self.pressed.remove(&keycode)
                 };
