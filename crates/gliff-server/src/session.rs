@@ -17,7 +17,8 @@ use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, version_mismatch, ChromaMode, ClientCaps, ClientMsg, ClipboardMsg, Codec, Greeting,
     OutputInfo as ProtoOutput, Rect, ServerMsg, SessionInfo, VideoPipeline, ERROR_ENDED_BY_HOST,
-    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, PROTOCOL_VERSION,
+    ERROR_NO_CHROMA, ERROR_NO_CODEC, ERROR_SETUP, ERROR_VERSION, FEATURE_CLIENT_REPEAT,
+    PROTOCOL_VERSION,
 };
 use gliff_sw::VideoMode;
 use gliff_transport::clipboard::progress::Jobs;
@@ -208,10 +209,11 @@ where
     )
     .await?;
 
+    let client_repeat = caps.features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
     let input = report_setup(
         &mut writer,
         shutdown.as_mut(),
-        start_input(&*backend, &output.name, &keymap),
+        start_input(&*backend, &output.name, &keymap, client_repeat),
     )
     .await?;
     input.send(output.logical_extent()).ok();
@@ -1973,10 +1975,16 @@ fn start_capture(
     backend.start_capture(cc, sink)
 }
 
-fn start_input(backend: &dyn Backend, output: &str, keymap: &str) -> Result<Box<dyn InputControl>> {
+fn start_input(
+    backend: &dyn Backend,
+    output: &str,
+    keymap: &str,
+    disable_repeat: bool,
+) -> Result<Box<dyn InputControl>> {
     let mut ic = InputConfig::new(output.to_string());
     ic.keymap = (!keymap.is_empty()).then(|| keymap.to_string());
-    tracing::debug!(bytes = keymap.len(), "client keymap");
+    ic.disable_repeat = disable_repeat;
+    tracing::debug!(bytes = keymap.len(), disable_repeat, "client keymap");
     backend.start_input(ic)
 }
 

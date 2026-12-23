@@ -3,7 +3,7 @@
 //! streams, or a single 4:2:0 one) and hand finished pictures to the window.
 //! Input flows the other way as `ClientMsg`s.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use bytes::Bytes;
 use gliff_proto::clipboard::CHUNK;
 use gliff_proto::{
     features, is_incompatible, version_mismatch, ChromaMode, ClientCaps, ClientMsg, Codec,
-    ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, ERROR_SETUP, FEATURE_LOCK_STATE,
-    PROTOCOL_VERSION,
+    ServerMsg, VideoPipeline, ERROR_ENDED_BY_HOST, ERROR_SETUP, FEATURE_CLIENT_REPEAT,
+    FEATURE_LOCK_STATE, PROTOCOL_VERSION,
 };
 use gliff_sw::{BgraFrame, Decoder};
 use gliff_transport::clipboard::progress::Progress;
@@ -453,6 +453,17 @@ impl Config {
     }
 }
 
+/// Track held keys for a server without `client-repeat`, returning true for
+/// auto-repeat presses that should be dropped.
+fn is_legacy_repeat(held_keys: &mut BTreeSet<u32>, keycode: u32, pressed: bool) -> bool {
+    if pressed {
+        !held_keys.insert(keycode)
+    } else {
+        held_keys.remove(&keycode);
+        false
+    }
+}
+
 async fn session<R, W>(
     rd: R,
     wr: W,
@@ -500,6 +511,7 @@ where
         let mut got_ack = false;
         let mut headless = false;
         let mut server_locks = false;
+        let mut server_client_repeat = false;
         let mut screens = Vec::new();
         loop {
             match reader.read_msg::<ServerMsg>().await? {
@@ -515,6 +527,7 @@ where
                     }
                     headless = session.headless;
                     server_locks = features.iter().any(|f| f == FEATURE_LOCK_STATE);
+                    server_client_repeat = features.iter().any(|f| f == FEATURE_CLIENT_REPEAT);
                     screens = outputs
                         .into_iter()
                         .filter(|o| is_screen_name(&o.name))
@@ -548,6 +561,7 @@ where
                         cfg,
                         headless,
                         server_locks,
+                        server_client_repeat,
                         pipeline,
                         fps_cap,
                         screens,
@@ -568,7 +582,7 @@ where
             }
         }
     };
-    let (mut cfg, headless, server_locks, pipeline, mut fps_cap, screens) = tokio::select! {
+    let (mut cfg, headless, server_locks, server_client_repeat, pipeline, mut fps_cap, screens) = tokio::select! {
         done = handshake => done?,
         _ = async { while input.recv().await.is_some() {} } => return Ok(()),
     };
@@ -633,9 +647,16 @@ where
         let bridge = bridge.clone();
         tokio::task::spawn_local(async move {
             let mut intent = PasteIntent::default();
+            let mut held_keys = BTreeSet::new();
             while let Some(m) = input.recv().await {
                 if matches!(m, ClientMsg::Locks { .. }) && !server_locks {
                     continue;
+                }
+                // A server without `client-repeat` repeats held keys itself.
+                if let ClientMsg::Key { keycode, pressed } = m {
+                    if !server_client_repeat && is_legacy_repeat(&mut held_keys, keycode, pressed) {
+                        continue;
+                    }
                 }
                 // Copied files go to the Machine only when a paste is about
                 // to happen; it then needs a moment to take them before the
@@ -1438,6 +1459,15 @@ mod tests {
             server.drop_stream();
             fake::ended(task).await.expect("ends cleanly");
         });
+    }
+
+    #[test]
+    fn is_legacy_repeat_drops_only_repeated_presses() {
+        let mut held = BTreeSet::new();
+        assert!(!is_legacy_repeat(&mut held, 31, true));
+        assert!(is_legacy_repeat(&mut held, 31, true));
+        assert!(!is_legacy_repeat(&mut held, 31, false));
+        assert!(!is_legacy_repeat(&mut held, 31, true));
     }
 
     #[test]

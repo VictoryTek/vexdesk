@@ -84,6 +84,12 @@ fn modifier_of(keycode: u32) -> Option<u8> {
     }
 }
 
+/// Whether a held `keycode` goes on as repeated presses. A modifier and Caps
+/// Lock do not: the Linux viewer sends them once too.
+pub fn repeats(keycode: u32) -> bool {
+    modifier_of(keycode).is_none() && keycode != KEY_CAPSLOCK
+}
+
 /// The evdev code of a key named on the command line: a letter, a digit,
 /// `f1`..`f12`, or one of a few others, in any case.
 fn key_from_name(name: &str) -> Result<u32, String> {
@@ -296,7 +302,7 @@ impl ReleaseHotkey {
 pub enum Action {
     /// Not ours: let Windows have it.
     Pass,
-    /// Ours, with nothing to send (a key held down repeating).
+    /// Ours, with nothing to send (a held modifier repeating, F11's repeats).
     Swallow,
     /// Send it to the remote and keep it from Windows.
     Forward { keycode: u32, pressed: bool },
@@ -447,7 +453,17 @@ impl Filter {
                 return Action::Release;
             }
             if !self.held.insert(keycode) {
-                return Action::Swallow;
+                // The server turns off its own key repeat (the `client-repeat`
+                // feature), so a repeating key goes on as a fresh press, as in
+                // the Linux viewer.
+                return if repeats(keycode) {
+                    Action::Forward {
+                        keycode,
+                        pressed: true,
+                    }
+                } else {
+                    Action::Swallow
+                };
             }
         } else if !self.held.remove(&keycode) {
             // Down before the grab began: Windows still counts it as down.
@@ -730,14 +746,26 @@ mod tests {
     }
 
     #[test]
-    fn a_held_key_is_sent_once() {
+    fn a_held_key_repeats_as_new_presses() {
         let mut f = on();
+        let press = Action::Forward {
+            keycode: 30,
+            pressed: true,
+        };
+        assert_eq!(f.on_key(A, false, true, false), press);
+        assert_eq!(f.on_key(A, false, true, false), press);
+        assert_eq!(f.on_key(A, false, true, false), press);
+    }
+
+    #[test]
+    fn a_held_modifier_does_not_repeat() {
+        let mut f = on();
+        let ctrl = 0x1D;
         assert!(matches!(
-            f.on_key(A, false, true, false),
+            f.on_key(ctrl, false, true, false),
             Action::Forward { .. }
         ));
-        assert_eq!(f.on_key(A, false, true, false), Action::Swallow);
-        assert_eq!(f.on_key(A, false, true, false), Action::Swallow);
+        assert_eq!(f.on_key(ctrl, false, true, false), Action::Swallow);
     }
 
     #[test]
@@ -1036,7 +1064,10 @@ mod tests {
         f.on_key_at(ESC, false, true, false, t);
         assert_eq!(
             f.on_key_at(ESC, false, true, false, t + Duration::from_millis(30)),
-            Action::Swallow
+            Action::Forward {
+                keycode: 1,
+                pressed: true
+            }
         );
     }
 
