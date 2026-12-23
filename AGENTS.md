@@ -35,6 +35,7 @@ Fast verify (also run by the Stop hook): `scripts/check-local.sh`
 - On this machine run `scripts/check-local.sh` in place of `scripts/check.sh`, and judge it by its exit code.
 - Windows checks, builds, installs and screenshots for `vexdesk` go through `scripts/winvm.sh` (the Windows VM); read its header first.
 - Pushing a `v*` or `win-v*` tag publishes a release.
+- A pull request that merges upstream (`sync/*` branches, the sync-failure issues) is merged with `gh pr merge --merge`, not `--squash`: a squash drops upstream's commits from history, so the next sync conflicts again. This overrides the `land` skill's squash command.
 
 ## Forbidden commands
 
