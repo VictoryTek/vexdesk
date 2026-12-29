@@ -58,6 +58,10 @@ The git guard hook is for accidents: add no rules or parsing to it for contrived
 
 Merge policy: ask before merging, then merge when the `land` skill's merge rules hold. To make a human click merge instead, change this line to "Merge policy: stop at an open pull request."
 
+## Unattended upstream sync
+
+The scheduled task "Upstream sync" follows `docs/agents/upstream-sync.md`. For that task only, the user has approved in advance, with no question asked: pushing `sync/*` branches, opening, updating, closing and reopening their pull requests, marking them ready, commenting on them, filing `needs-triage` issues, and working from the runbook without plan approval. It never merges, force pushes, pushes tags, or changes repository settings.
+
 ## Agent skills
 
 ### Issue tracker

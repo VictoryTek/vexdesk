@@ -480,7 +480,7 @@ check_target() {
 
 # A merge needs a recorded review and green checks.
 check_gh() {
-  local repo="" help="" args=() all=("$@")
+  local repo="" help="" rewrite="" merge="" args=() all=("$@")
   while [ $# -gt 0 ]; do
     case "$1" in
       -R|--repo) repo="${2-}"; shift ;;
@@ -488,11 +488,13 @@ check_gh() {
       -R?*) repo="${1#-R}"; repo="${repo#=}" ;;
       --admin|--admin=*) block "--admin bypasses the merge rules. Not allowed." ;;
       --help|-h) help=1 ;;
+      --squash|--squash=*|--rebase|--rebase=*) rewrite=1 ;;
+      --merge) merge=1 ;;
       --help=*|-h=*) help="" ;; # a later =false turns help off, so the gate must run
       -c|--comment) [ "${args[1]-}" = review ] || shift ;;  # on pr review it takes no value
       --body|--body-file|--subject|--title|--author-email|--match-head-commit|--reason|--duplicate-of) shift ;;
       --*) ;;
-      -?*) short_flags "$1" bFtAc; value_follows && shift ;;
+      -?*) short_flags "$1" bFtAc; [[ $flags == *[sr]* ]] && rewrite=1; [[ $flags == *m* ]] && merge=1; value_follows && shift ;;
       -*) ;;
       *\>|*\<) shift ;;
       *\>*|*\<*) ;;
@@ -530,7 +532,14 @@ check_gh() {
   [ -z "$pushed" ] || block "this merges in the same command as a git push, so the review and checks would be read for the old head. Push first, wait for checks, record the review, then merge in a separate command."
 
   command -v gh >/dev/null 2>&1 || block "gh is not installed, so the merge gate cannot run."
-  local head files n out rc
+  local head files n out rc branch
+  # A squash or rebase drops upstream's commits, so the next sync conflicts again. With
+  # neither flag nor --merge, gh offers all three.
+  if [ -n "$rewrite" ] || [ -z "$merge" ]; then
+    branch="$(gh pr view ${sel:+"$sel"} ${target:+-R "$target"} --json headRefName --jq .headRefName 2>/dev/null)"
+    [ -n "$branch" ] || block "cannot read the pull request's branch ($sel). Check 'gh auth status' and the PR number."
+    [[ $branch == sync/* ]] && block "$branch merges upstream. Use gh pr merge --merge, not squash or rebase."
+  fi
   head="$(gh pr view ${sel:+"$sel"} ${target:+-R "$target"} --json headRefOid --jq '.headRefOid[0:7]' 2>/dev/null)"
   [ -z "$head" ] && block "cannot read the pull request ($sel). Check 'gh auth status' and the PR number."
   # An unreadable or empty file list counts as code, so it needs a review.
