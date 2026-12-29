@@ -92,6 +92,12 @@ pub trait Backend: Send + Sync {
 
     fn remove_output(&self, name: &str) -> Result<()>;
 
+    /// Whether a config reload can silently drop the mode [`Backend::set_mode`]
+    /// gave a virtual output, so the session has to set it again.
+    fn loses_mode_on_reload(&self) -> bool {
+        false
+    }
+
     /// Round a requested mode so `scale` divides it into whole logical
     /// pixels, the way this compositor needs.
     fn align_mode(&self, width: u32, height: u32, scale: f32) -> (u32, u32);

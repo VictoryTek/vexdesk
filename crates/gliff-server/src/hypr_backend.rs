@@ -80,6 +80,10 @@ impl Backend for HyprBackend {
             .set_monitor_mode(name, width, height, hz, scale)?)
     }
 
+    fn loses_mode_on_reload(&self) -> bool {
+        true
+    }
+
     fn remove_output(&self, name: &str) -> Result<()> {
         Ok(self.instance.remove_output(name)?)
     }
