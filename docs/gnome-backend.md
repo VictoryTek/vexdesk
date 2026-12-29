@@ -400,6 +400,8 @@ show up when you use it:
 
 ## Keeping up with upstream
 
+A scheduled task on the developer machine finishes each sync and checks for parity gaps: `docs/agents/upstream-sync.md`.
+
 This fork merges omacom/gliff's `main` regularly. `scripts/sync-upstream.sh`
 makes the merge branch (`--dry-run` shows what it would do without keeping
 anything), and `.github/workflows/upstream-sync.yml` runs it every Monday,
