@@ -17,7 +17,7 @@ Work in a new `git worktree` in a temporary directory, never in the user's check
 
 ## 2. Merge by hand
 
-The open `sync-failure` issue says what failed. Branch `sync/<issue>-upstream-manual` (no issue: `sync/upstream-<short sha>`) from `origin/main`, then `git merge upstream/main`.
+The open `sync-failure` issue says what failed. Resuming an earlier attempt: check out its branch. Otherwise make `sync/<issue>-upstream-manual` (no issue: `sync/upstream-<short sha>`) from `origin/main`. Then `git merge upstream/main`.
 
 Keep the fork's side of each conflict and carry upstream's intent into it (`CODING_STANDARDS.md`, ADR-0002, the patch table in `docs/PLAN.md`). A merge without conflicts can still fail to build: upstream calls Hyprland where the fork calls the `Backend` trait. If `bin/build` fails on `Cargo.lock` with `--locked`, run `cargo update -w` and check that only version numbers of workspace crates changed.
 
