@@ -2,7 +2,7 @@
 
 The runbook for the scheduled task "Upstream sync" (T3, Tuesdays 09:00, this machine). The GitHub workflow (`.github/workflows/upstream-sync.yml`) merges upstream on Mondays; this task finishes what it cannot, then looks for parity gaps. Follow the `land` skill, with the standing permission in `AGENTS.md`.
 
-Work in a new `git worktree` in a temporary directory, never in the user's checkout. Remove it at the end. Fetch with `--no-tags`: upstream's `v*` tags would publish a release if pushed.
+Work in a new `git worktree` under `~/.cache/vexdesk-sync/` (`/tmp` is too small for the builds), never in the user's checkout. Remove it at the end. Fetch with `--no-tags`: upstream's `v*` tags would publish a release if pushed.
 
 ## 1. Find the work
 
@@ -24,7 +24,7 @@ Keep the fork's side of each conflict and carry upstream's intent into it (`CODI
 ## 3. Check, review, open the pull request
 
 - Build, `scripts/check-local.sh` and `scripts/winvm.sh check`, all exit 0.
-- GNOME smoke, only when the merge changes `crates/gliff-server`, `gliff-vk`, `gliff-va`, `gliff-proto` or a `gnome-*` crate. It mirrors the live screen for a few seconds. Inside `nix develop`, with the `lib` directory of a `/nix/store/*vulkan-loader*` on `LD_LIBRARY_PATH`:
+- GNOME smoke, only when the merge changes a `crates/gnome-*` or `crates/hypr-*` crate, or `gliff-server`, `gliff-backend`, `gliff-proto`, `gliff-transport`, `gliff-sw`, `gliff-vk` or `gliff-va`. It mirrors the live screen for a few seconds. A locked screen refuses it (`loginctl show-session <id> -p LockedHint`): then skip it, say so in the pull request and leave that a draft. Inside `nix develop`, with the `lib` directory of a `/nix/store/*vulkan-loader*` on `LD_LIBRARY_PATH`:
 
   ```bash
   # From the worktree's root, after the build.
