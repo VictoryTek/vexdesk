@@ -11,7 +11,7 @@ Work in a new `git worktree` in a temporary directory, never in the user's check
 1. An open `sync/*` pull request that is ready (not a draft), green, and has `Review: PASS` on its head: it waits for the user. Make no other, say so, go to step 4.
 2. Any other open `sync/*` pull request (the workflow's, or an earlier run that stopped): step 3 on its branch, redoing whatever is missing or failing.
 3. `git log origin/main..upstream/main` not empty:
-   - A local or `origin` `sync/*` branch that is not merged and contains `upstream/main` is an earlier attempt: check that its own commits are only the merge and its fixes, then resume it at step 2 or 3.
+   - A local or `origin` `sync/*` branch that is not merged into `origin/main` is an earlier attempt: check that its own commits are only upstream merges and their fixes, then resume it. If `upstream/main` has moved since, merge it into that branch (step 2), else go on to step 3.
    - Otherwise step 2.
 4. Nothing new: step 4.
 
@@ -25,10 +25,21 @@ Keep the fork's side of each conflict and carry upstream's intent into it (`CODI
 
 - Build, `scripts/check-local.sh` and `scripts/winvm.sh check`, all exit 0.
 - GNOME smoke, only when the merge changes `crates/gliff-server`, `gliff-vk`, `gliff-va`, `gliff-proto` or a `gnome-*` crate. It mirrors the live screen for a few seconds. Inside `nix develop`, with the `lib` directory of a `/nix/store/*vulkan-loader*` on `LD_LIBRARY_PATH`:
-  - Call the binaries just built, `./target/release/gliff-probe` and `./target/release/gliff-server`. The bare names are the installed ones.
-  - `gliff-probe gpu` and `gliff-probe --video gpu roundtrip`.
-  - In one shell script: start `gliff-server --listen 127.0.0.1:9187` in the background, set `trap 'kill "$server" 2>/dev/null' EXIT` at once, then run `timeout 60 ./target/release/gliff-probe --video gpu stream-bench --connect 127.0.0.1:9187 --seconds 5`. It passes when it exits 0 and prints `first_frame_decoded`.
-  - Do not use `serve-test`: it prints the user's clipboard. Never `pkill`: the user may have a live `gliff-server`.
+
+  ```bash
+  # From the worktree's root, after the build.
+  log=$(mktemp)
+  probe=./target/release/gliff-probe
+  "$probe" gpu && "$probe" --video gpu roundtrip || exit 1
+  RUST_LOG=info ./target/release/gliff-server --listen 127.0.0.1:9187 >"$log" 2>&1 &
+  server=$!
+  trap 'kill "$server" 2>/dev/null' EXIT
+  timeout 30 sh -c 'until grep -q listening "$1"; do sleep 1; done' _ "$log" || { cat "$log"; exit 1; }
+  out=$(timeout 60 "$probe" --video gpu stream-bench --connect 127.0.0.1:9187 --seconds 5) || exit 1
+  grep first_frame_decoded <<<"$out"
+  ```
+
+  It passes when it exits 0. Keep the binaries' paths: the bare names are the installed ones. Do not use `serve-test`, which prints the user's clipboard. Never `pkill`: the user may have a live `gliff-server`.
 - `scripts/e2e.sh` needs Hyprland: say in the pull request that it was not run.
 - Sol review and the reviewer, as in `land`.
 - Open the pull request against `VictoryTek/vexdesk`, or update the workflow's. Record `Review: PASS <sha>`. A workflow pull request has its CI waiting for approval: close and reopen it to start the checks, and mark it ready once they and the checks above pass.
