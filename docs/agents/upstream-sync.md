@@ -6,11 +6,14 @@ Work in a new `git worktree` in a temporary directory, never in the user's check
 
 ## 1. Find the work
 
-- `git fetch --no-tags origin && git fetch --no-tags upstream`.
-- An open pull request from a `sync/*` branch that already has `Review: PASS` on its head is waiting for the user: do not make another, say so, and go to step 4.
-- An open one without it (the workflow's): go to step 3 with that branch.
-- `git log origin/main..upstream/main` not empty, and no open sync pull request: step 2.
-- Otherwise step 4.
+`git fetch --no-tags --prune origin && git fetch --no-tags upstream`, then take the first that applies:
+
+1. An open `sync/*` pull request that is ready (not a draft), green, and has `Review: PASS` on its head: it waits for the user. Make no other, say so, go to step 4.
+2. Any other open `sync/*` pull request (the workflow's, or an earlier run that stopped): step 3 on its branch, redoing whatever is missing or failing.
+3. `git log origin/main..upstream/main` not empty:
+   - A local or `origin` `sync/*` branch that is not merged and contains `upstream/main` is an earlier attempt: check that its own commits are only the merge and its fixes, then resume it at step 2 or 3.
+   - Otherwise step 2.
+4. Nothing new: step 4.
 
 ## 2. Merge by hand
 
@@ -22,9 +25,10 @@ Keep the fork's side of each conflict and carry upstream's intent into it (`CODI
 
 - Build, `scripts/check-local.sh` and `scripts/winvm.sh check`, all exit 0.
 - GNOME smoke, only when the merge changes `crates/gliff-server`, `gliff-vk`, `gliff-va`, `gliff-proto` or a `gnome-*` crate. It mirrors the live screen for a few seconds. Inside `nix develop`, with the `lib` directory of a `/nix/store/*vulkan-loader*` on `LD_LIBRARY_PATH`:
-  - `gliff-probe gpu` and `gliff-probe --video gpu roundtrip`
-  - `gliff-server --listen 127.0.0.1:9187` in the background, then `gliff-probe serve-test --connect 127.0.0.1:9187 | grep -v '^CLIP'` (those lines are the user's clipboard)
-  - Stop that server by its PID. Never `pkill`: the user may have a live `gliff-server`.
+  - Call the binaries just built, `./target/release/gliff-probe` and `./target/release/gliff-server`. The bare names are the installed ones.
+  - `gliff-probe gpu` and `gliff-probe --video gpu roundtrip`.
+  - In one shell script: start `gliff-server --listen 127.0.0.1:9187` in the background, set `trap 'kill "$server" 2>/dev/null' EXIT` at once, then run `timeout 60 ./target/release/gliff-probe --video gpu stream-bench --connect 127.0.0.1:9187 --seconds 5`. It passes when it exits 0 and prints `first_frame_decoded`.
+  - Do not use `serve-test`: it prints the user's clipboard. Never `pkill`: the user may have a live `gliff-server`.
 - `scripts/e2e.sh` needs Hyprland: say in the pull request that it was not run.
 - Sol review and the reviewer, as in `land`.
 - Open the pull request against `VictoryTek/vexdesk`, or update the workflow's. Record `Review: PASS <sha>`. A workflow pull request has its CI waiting for approval: close and reopen it to start the checks, and mark it ready once they and the checks above pass.
@@ -32,7 +36,7 @@ Keep the fork's side of each conflict and carry upstream's intent into it (`CODI
 
 ## 4. Gap audit
 
-A pull request comment `Gap audit: <old>..<new>` (upstream shas) marks what has been audited. Take the newest one among the `sync/*` pull requests. The range to audit is from its `<new>` to the upstream commit merged by the newest sync pull request, open or merged. An empty range: nothing to audit.
+A pull request comment `Gap audit: <old>..<new>` (upstream shas) marks what has been audited. Take the newest one among the `sync/*` pull requests; with none yet, `<new>` is `2f5a49a` (audited by hand, #140 to #150). The range to audit is from its `<new>` to the upstream commit merged by the newest sync pull request, open or merged. An empty range: nothing to audit.
 
 For each upstream change in the range, check the behaviour the user would see:
 
@@ -40,7 +44,7 @@ For each upstream change in the range, check the behaviour the user would see:
 |---|---|
 | `crates/gliff` (keys, clicks, tabs, labels, states, flags) | `crates/vexdesk` does the same (`CODING_STANDARDS.md`, Linux parity) |
 | `crates/gliff-server`, `crates/hypr-*` | `crates/gnome-*` and the `Backend` trait do the same on GNOME |
-| `crates/gliff-proto` | both handle the new message or feature |
+| a shared crate (`gliff-proto`, `gliff-transport`, `gliff-sw`, `gliff-vk`, `gliff-va`) | trace what the user would see through each caller: `vexdesk`, the Linux viewer, the server and its GNOME side |
 
 Read the code on both sides: a feature can merge cleanly and still be missing. A difference that `docs/PLAN.md`, `docs/gnome-backend.md` or a closed `wontfix` / not-planned issue records as chosen is not a gap.
 
